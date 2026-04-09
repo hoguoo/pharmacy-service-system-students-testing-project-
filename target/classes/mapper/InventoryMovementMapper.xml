@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.InventoryMovementMapper">
+
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.InventoryMovement">
+            <id property="id" column="id" />
+            <result property="movementType" column="movement_type" />
+            <result property="qty" column="qty" />
+            <result property="batchId" column="batch_id" />
+            <result property="fromWarehouseId" column="from_warehouse_id" />
+            <result property="toWarehouseId" column="to_warehouse_id" />
+            <result property="orderId" column="order_id" />
+            <result property="operatorName" column="operator_name" />
+            <result property="patientId" column="patient_id" />
+            <result property="operatorId" column="operator_id" />
+            <result property="movementDate" column="movement_date" />
+            <result property="remarks" column="remarks" />
+            <result property="reason" column="reason" />
+            <result property="updatedTime" column="updated_time" />
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id,movement_type,qty,batch_id,from_warehouse_id,to_warehouse_id,
+        order_id,patient_id,prescription_no,operator_id,movement_date,
+        remarks,reason,updated_time
+    </sql>
+
+    <select id="selectByPrimaryKey" parameterType="java.lang.Long" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List" />
+        from inventory_movement
+        where  id = #{id}
+    </select>
+    <!-- 根据批次ID查询库存变动记录 -->
+    <select id="selectMovementsByBatchId" parameterType="long" resultType="com.pharmacy.system.entity.InventoryMovement">
+        SELECT
+        id,
+        movement_type,
+        qty,
+        batch_id,
+        from_warehouse_id,
+        to_warehouse_id,
+        order_id,
+        patient_id,
+        prescription_no,
+        operator_id,
+        movement_date,
+        remarks,
+        updated_time,
+        reason,
+        operator_name
+        FROM inventory_movement
+        WHERE batch_id = #{batchId}
+        ORDER BY movement_date DESC
+    </select>
+
+    <!-- 根据批次ID汇总入库/出库数量 -->
+    <select id="selectMovementSummaryByBatchId" parameterType="long" resultType="map">
+        SELECT
+        SUM(CASE WHEN movement_type = 'IN' THEN qty ELSE 0 END) as total_in,
+        SUM(CASE WHEN movement_type = 'OUT' THEN qty ELSE 0 END) as total_out,
+        COUNT(*) as movement_count
+        FROM inventory_movement
+        WHERE batch_id = #{batchId}
+    </select>
+    <delete id="deleteByPrimaryKey" parameterType="java.lang.Long">
+        delete from inventory_movement
+        where  id = #{id}
+    </delete>
+    <insert id="insert" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.InventoryMovement" useGeneratedKeys="true">
+        insert into inventory_movement
+        ( id,movement_type,qty,batch_id,from_warehouse_id,to_warehouse_id,
+        order_id,patient_id,prescription_no,transfer_no,operator_id,operator_name,movement_date,
+        remarks,reason,updated_time)
+        values (#{id},#{movementType},#{qty},#{batchId},#{fromWarehouseId},#{toWarehouseId},
+        #{orderId},#{patientId},#{prescriptionNo},#{transferNo},#{operatorId},#{operatorName},#{movementDate},
+        #{remarks},#{reason},#{updatedTime})
+    </insert>
+    <insert id="insertSelective" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.InventoryMovement" useGeneratedKeys="true">
+        insert into inventory_movement
+        <trim prefix="(" suffix=")" suffixOverrides=",">
+                <if test="id != null">id,</if>
+                <if test="movementType != null">movement_type,</if>
+                <if test="qty != null">qty,</if>
+                <if test="batchId != null">batch_id,</if>
+                <if test="fromWarehouseId != null">from_warehouse_id,</if>
+                <if test="toWarehouseId != null">to_warehouse_id,</if>
+                <if test="orderId != null">order_id,</if>
+                <if test="patientId != null">patient_id,</if>
+                <if test="operatorId != null">operator_id,</if>
+                <if test="movementDate != null">movement_date,</if>
+                <if test="remarks != null">remarks,</if>
+                <if test="reason != null">reason,</if>
+                <if test="updatedTime != null">updated_time,</if>
+        </trim>
+        <trim prefix="values (" suffix=")" suffixOverrides=",">
+                <if test="id != null">#{id},</if>
+                <if test="movementType != null">#{movementType},</if>
+                <if test="qty != null">#{qty},</if>
+                <if test="batchId != null">#{batchId},</if>
+                <if test="fromWarehouseId != null">#{fromWarehouseId},</if>
+                <if test="toWarehouseId != null">#{toWarehouseId},</if>
+                <if test="orderId != null">#{orderId},</if>
+                <if test="patientId != null">#{patientId},</if>
+                <if test="operatorId != null">#{operatorId},</if>
+                <if test="movementDate != null">#{movementDate},</if>
+                <if test="remarks != null">#{remarks},</if>
+                <if test="reason != null">#{reason},</if>
+                <if test="updatedTime != null">#{updatedTime},</if>
+        </trim>
+    </insert>
+    <update id="updateByPrimaryKeySelective" parameterType="com.pharmacy.system.entity.InventoryMovement">
+        update inventory_movement
+        <set>
+                <if test="movementType != null">
+                    movement_type = #{movementType},
+                </if>
+                <if test="qty != null">
+                    qty = #{qty},
+                </if>
+                <if test="batchId != null">
+                    batch_id = #{batchId},
+                </if>
+                <if test="fromWarehouseId != null">
+                    from_warehouse_id = #{fromWarehouseId},
+                </if>
+                <if test="toWarehouseId != null">
+                    to_warehouse_id = #{toWarehouseId},
+                </if>
+                <if test="orderId != null">
+                    order_id = #{orderId},
+                </if>
+                <if test="patientId != null">
+                    patient_id = #{patientId},
+                </if>
+                <if test="prescriptionNo != null">
+                    prescription_no = #{prescriptionNo},
+                </if>
+                <if test="operatorId != null">
+                    operator_id = #{operatorId},
+                </if>
+                <if test="movementDate != null">
+                    movement_date = #{movementDate},
+                </if>
+                <if test="remarks != null">
+                    remarks = #{remarks},
+                </if>
+                <if test="reason != null">
+                    reason = #{reason},
+                </if>
+                <if test="updatedTime != null">
+                    updated_time = #{updatedTime},
+                </if>
+        </set>
+        where   id = #{id}
+    </update>
+    <update id="updateByPrimaryKey" parameterType="com.pharmacy.system.entity.InventoryMovement">
+        update inventory_movement
+        set
+            movement_type =  #{movementType},
+            qty =  #{qty},
+            batch_id =  #{batchId},
+            from_warehouse_id =  #{fromWarehouseId},
+            to_warehouse_id =  #{toWarehouseId},
+            order_id =  #{orderId},
+            patient_id =  #{patientId},
+            prescription_no = #{prescriptionNo},
+            operator_id =  #{operatorId},
+            movement_date =  #{movementDate},
+            remarks =  #{remarks},
+            reason = #{reason},
+            updated_time = #{updatedTime}
+            where   id = #{id}
+    </update>
+</mapper>

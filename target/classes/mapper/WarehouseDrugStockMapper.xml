@@ -1,0 +1,262 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.WarehouseDrugStockMapper">
+
+    <resultMap id="WarehouseDrugStockResultMap" type="com.pharmacy.system.entity.WarehouseDrugStock">
+        <id column="id" property="id"/>
+        <result column="warehouse_id" property="warehouseId"/>
+        <result column="drug_id" property="drugId"/>
+        <result column="stock_quantity" property="stockQuantity"/>
+        <result column="safety_stock" property="safetyStock"/>
+        <result column="max_stock" property="maxStock"/>
+        <result column="stock_value" property="stockValue"/>
+        <result column="version" property="version"/>
+        <result column="create_time" property="createTime"/>
+        <result column="update_time" property="updateTime"/>
+        <result column="locked_quantity" property="lockedQuantity"/>
+    </resultMap>
+
+    <resultMap id="WarehouseDrugStockVOResultMap" type="com.pharmacy.system.entity.vo.WarehouseDrugStockVO">
+        <id column="id" property="id"/>
+        <result column="warehouse_id" property="warehouseId"/>
+        <result column="drug_id" property="drugId"/>
+        <result column="stock_quantity" property="stockQuantity"/>
+        <result column="safety_stock" property="safetyStock"/>
+        <result column="max_stock" property="maxStock"/>
+        <result column="stock_value" property="stockValue"/>
+        <result column="version" property="version"/>
+        <result column="create_time" property="createTime"/>
+        <result column="update_time" property="updateTime"/>
+        <result column="drug_name" property="drugName"/>
+        <result column="drug_code" property="drugCode"/>
+        <result column="specification" property="specification"/>
+        <result column="warehouse_name" property="warehouseName"/>
+        <result column="warehouse_code" property="warehouseCode"/>
+        <result column="unit_price" property="unitPrice"/>
+    </resultMap>
+
+    <resultMap id="DrugStockDistributionVOResultMap" type="com.pharmacy.system.entity.vo.DrugStockDistributionVO">
+        <result column="warehouse_id" property="warehouseId"/>
+        <result column="warehouse_name" property="warehouseName"/>
+        <result column="stock_quantity" property="stockQuantity"/>
+        <result column="safety_stock" property="safetyStock"/>
+        <result column="max_stock" property="maxStock"/>
+        <result column="stock_value" property="stockValue"/>
+        <result column="is_below_safety" property="isBelowSafety"/>
+        <result column="is_above_max" property="isAboveMax"/>
+    </resultMap>
+
+    <!-- 分页查询仓库药品库存 -->
+    <select id="selectWarehouseStockPage" resultMap="WarehouseDrugStockVOResultMap">
+        SELECT
+        s.*,
+        d.name as drug_name,
+        d.drug_code as drug_code,
+        d.specification as specification,
+        d.unit_price as unit_price,
+        w.warehouse_name as warehouse_name,
+        w.warehouse_code as warehouse_code
+        FROM warehouse_drug_stock s
+        LEFT JOIN drug d ON s.drug_id = d.id AND d.is_deleted = 0
+        LEFT JOIN warehouse w ON s.warehouse_id = w.id AND w.is_deleted = 0
+        WHERE 1=1
+        <if test="query.warehouseId != null">
+            AND s.warehouse_id = #{query.warehouseId}
+        </if>
+        <if test="query.drugName != null and query.drugName != ''">
+            AND d.name LIKE CONCAT('%', #{query.drugName}, '%')
+        </if>
+        <if test="query.drugCode != null and query.drugCode != ''">
+            AND d.drug_code LIKE CONCAT('%', #{query.drugCode}, '%')
+        </if>
+        <if test="query.minStock != null">
+            AND s.stock_quantity >= #{query.minStock}
+        </if>
+        <if test="query.maxStock != null">
+            AND s.stock_quantity <![CDATA[<=]]> #{query.maxStock}
+        </if>
+        <if test="query.warningType != null">
+            <choose>
+                <when test="query.warningType == 1">
+                    AND s.stock_quantity <![CDATA[<]]> s.safety_stock
+                </when>
+                <when test="query.warningType == 2">
+                    AND s.max_stock IS NOT NULL AND s.stock_quantity > s.max_stock
+                </when>
+            </choose>
+        </if>
+        ORDER BY
+        <choose>
+            <when test="query.orderBy == 'stock_quantity'">s.stock_quantity</when>
+            <when test="query.orderBy == 'stock_value'">s.stock_value</when>
+            <when test="query.orderBy == 'drug_name'">d.name</when>
+            <otherwise>s.update_time</otherwise>
+        </choose>
+        <choose>
+            <when test="query.orderType == 'asc'">ASC</when>
+            <otherwise>DESC</otherwise>
+        </choose>
+    </select>
+
+    <!-- 根据仓库ID和药品ID查询库存 -->
+    <select id="selectByWarehouseAndDrug" resultMap="WarehouseDrugStockResultMap">
+        SELECT *
+        FROM warehouse_drug_stock
+        WHERE warehouse_id = #{warehouseId}
+          AND drug_id = #{drugId}
+        LIMIT 1
+    </select>
+
+    <!-- 查询药品在各仓库的库存分布 -->
+    <select id="selectDrugStockDistribution" resultMap="DrugStockDistributionVOResultMap">
+        SELECT
+            s.warehouse_id,
+            w.warehouse_name,
+            s.stock_quantity,
+            s.safety_stock,
+            s.max_stock,
+            s.stock_value,
+            CASE WHEN s.stock_quantity <![CDATA[<]]> s.safety_stock THEN 1 ELSE 0 END as is_below_safety,
+            CASE WHEN s.max_stock IS NOT NULL AND s.stock_quantity > s.max_stock THEN 1 ELSE 0 END as is_above_max
+        FROM warehouse_drug_stock s
+                 LEFT JOIN warehouse w ON s.warehouse_id = w.id AND w.is_deleted = 0
+        WHERE s.drug_id = #{drugId}
+        ORDER BY s.stock_quantity DESC
+    </select>
+
+    <!-- 查询低于安全库存的药品 -->
+    <select id="selectBelowSafetyStock" resultMap="WarehouseDrugStockVOResultMap">
+        SELECT
+            s.*,
+            d.name as drug_name,
+            d.drug_code as drug_code,
+            d.specification as specification,
+            d.unit_price as unit_price,
+            w.warehouse_name as warehouse_name,
+            w.warehouse_code as warehouse_code
+        FROM warehouse_drug_stock s
+                 LEFT JOIN drug d ON s.drug_id = d.id AND d.is_deleted = 0
+                 LEFT JOIN warehouse w ON s.warehouse_id = w.id AND w.is_deleted = 0
+        WHERE s.warehouse_id = #{warehouseId}
+          AND s.stock_quantity <![CDATA[<]]> s.safety_stock
+        ORDER BY (s.safety_stock - s.stock_quantity) DESC
+    </select>
+
+    <!-- 查询高于最大库存的药品 -->
+    <select id="selectAboveMaxStock" resultMap="WarehouseDrugStockVOResultMap">
+        SELECT
+            s.*,
+            d.name as drug_name,
+            d.drug_code as drug_code,
+            d.specification as specification,
+            d.unit_price as unit_price,
+            w.warehouse_name as warehouse_name,
+            w.warehouse_code as warehouse_code
+        FROM warehouse_drug_stock s
+                 LEFT JOIN drug d ON s.drug_id = d.id AND d.is_deleted = 0
+                 LEFT JOIN warehouse w ON s.warehouse_id = w.id AND w.is_deleted = 0
+        WHERE s.warehouse_id = #{warehouseId}
+          AND s.max_stock IS NOT NULL
+          AND s.stock_quantity > s.max_stock
+        ORDER BY (s.stock_quantity - s.max_stock) DESC
+    </select>
+
+    <!-- 更新库存数量（乐观锁） -->
+    <update id="updateStockQuantity">
+        UPDATE warehouse_drug_stock
+        SET stock_quantity = #{newQuantity},
+            version = #{newVersion},
+            update_time = NOW()
+        WHERE id = #{id}
+          AND version = #{oldVersion}
+    </update>
+
+    <!-- 增量更新库存数量 -->
+    <update id="incrementStockQuantity">
+        UPDATE warehouse_drug_stock
+        SET stock_quantity = stock_quantity + #{quantityChange},
+            version = #{newVersion},
+            update_time = NOW()
+        WHERE id = #{id}
+          AND version = #{oldVersion}
+          AND stock_quantity + #{quantityChange} >= 0
+    </update>
+
+    <!-- 批量更新库存 -->
+    <update id="batchUpdateStock" parameterType="java.util.List">
+        <foreach collection="stocks" item="item" index="index" separator=";">
+            UPDATE warehouse_drug_stock
+            SET stock_quantity = #{item.stockQuantity},
+            version = version + 1,
+            update_time = NOW()
+            WHERE id = #{item.id}
+            AND version = #{item.version}
+        </foreach>
+    </update>
+
+    <!-- 查询仓库中所有药品库存 -->
+    <select id="selectByWarehouseId" resultMap="WarehouseDrugStockResultMap">
+        SELECT *
+        FROM warehouse_drug_stock
+        WHERE warehouse_id = #{warehouseId}
+        ORDER BY update_time DESC
+    </select>
+
+    <!-- 统计仓库药品库存价值 -->
+    <select id="calculateWarehouseStockValue" resultType="java.math.BigDecimal">
+        SELECT COALESCE(SUM(stock_value), 0)
+        FROM warehouse_drug_stock
+        WHERE warehouse_id = #{warehouseId}
+    </select>
+    <select id="selectLowStockDrugs" resultType="com.pharmacy.system.entity.vo.DrugStockLowVO">
+        SELECT
+            d.id as drugId,
+            d.drug_code as drugCode,
+            d.name as drugName,
+            d.specification,
+            d.unit,
+            SUM(wds.stock_quantity) as stockQuantity,
+            d.safety_stock as safetyStock,
+            d.unit_price as unitPrice
+        FROM warehouse_drug_stock wds
+                 JOIN drug d ON wds.drug_id = d.id
+        WHERE d.is_deleted = 0
+        GROUP BY d.id
+        ORDER BY stockQuantity ASC
+        LIMIT #{limit}
+    </select>
+    <!-- 锁定库存（创建调配单时调用） -->
+    <update id="lockStock">
+        UPDATE warehouse_drug_stock
+        SET locked_quantity = locked_quantity + #{quantity},
+            version = version + 1,
+            update_time = NOW()
+        WHERE warehouse_id = #{warehouseId}
+          AND drug_id = #{drugId}
+          AND (stock_quantity - locked_quantity) >= #{quantity}
+    </update>
+
+    <!-- 释放锁定（取消调配单时调用） -->
+    <update id="unlockStock">
+        UPDATE warehouse_drug_stock
+        SET locked_quantity = locked_quantity - #{quantity},
+            version = version + 1,
+            update_time = NOW()
+        WHERE warehouse_id = #{warehouseId}
+          AND drug_id = #{drugId}
+          AND locked_quantity >= #{quantity}
+    </update>
+
+    <!-- 完成调配时：扣减实际库存并释放锁定（原子操作） -->
+    <update id="completeTransferStock">
+        UPDATE warehouse_drug_stock
+        SET stock_quantity = stock_quantity - #{quantity},
+            locked_quantity = locked_quantity - #{quantity},
+            version = version + 1,
+            update_time = NOW()
+        WHERE warehouse_id = #{warehouseId}
+          AND drug_id = #{drugId}
+          AND stock_quantity >= #{quantity}
+          AND locked_quantity >= #{quantity}
+    </update>
+</mapper>

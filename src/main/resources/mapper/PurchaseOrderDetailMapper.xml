@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.PurchaseOrderDetailMapper">
+
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.PurchaseOrderDetail">
+            <id property="id" column="id" />
+            <result property="orderId" column="order_id" />
+            <result property="drugId" column="drug_id" />
+            <result property="drugCode" column="drug_code" />
+            <result property="drugName" column="drug_name" />
+            <result property="specification" column="specification" />
+            <result property="unit" column="unit" />
+            <result property="quantity" column="quantity" />
+            <result property="unitPrice" column="unit_price" />
+            <result property="amount" column="amount" />
+            <result property="receivedQuantity" column="received_quantity" />
+            <result property="remark" column="remark" />
+            <result property="createTime" column="create_time" />
+            <result property="updateTime" column="update_time" />
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id,order_id,drug_id,drug_code,drug_name,specification,
+        unit,quantity,unit_price,amount,received_quantity,
+        remark,create_time,update_time
+    </sql>
+
+    <select id="selectByPrimaryKey" parameterType="java.lang.Long" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List" />
+        from purchase_order_detail
+        where  id = #{id}
+    </select>
+
+    <delete id="deleteByPrimaryKey" parameterType="java.lang.Long">
+        delete from purchase_order_detail
+        where  id = #{id}
+    </delete>
+    <insert id="insert" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.PurchaseOrderDetail" useGeneratedKeys="true">
+        insert into purchase_order_detail
+        ( id,order_id,drug_id,drug_code,drug_name,specification,
+        unit,quantity,unit_price,amount,received_quantity,
+        remark,create_time,update_time)
+        values (#{id},#{orderId},#{drugId},#{drugCode},#{drugName},#{specification},
+        #{unit},#{quantity},#{unitPrice},#{amount},#{receivedQuantity},
+        #{remark},#{createTime},#{updateTime})
+    </insert>
+    <insert id="insertSelective" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.PurchaseOrderDetail" useGeneratedKeys="true">
+        insert into purchase_order_detail
+        <trim prefix="(" suffix=")" suffixOverrides=",">
+                <if test="id != null">id,</if>
+                <if test="orderId != null">order_id,</if>
+                <if test="drugId != null">drug_id,</if>
+                <if test="drugCode != null">drug_code,</if>
+                <if test="drugName != null">drug_name,</if>
+                <if test="specification != null">specification,</if>
+                <if test="unit != null">unit,</if>
+                <if test="quantity != null">quantity,</if>
+                <if test="unitPrice != null">unit_price,</if>
+                <if test="amount != null">amount,</if>
+                <if test="receivedQuantity != null">received_quantity,</if>
+                <if test="remark != null">remark,</if>
+                <if test="createTime != null">create_time,</if>
+                <if test="updateTime != null">update_time,</if>
+        </trim>
+        <trim prefix="values (" suffix=")" suffixOverrides=",">
+                <if test="id != null">#{id},</if>
+                <if test="orderId != null">#{orderId},</if>
+                <if test="drugId != null">#{drugId},</if>
+                <if test="drugCode != null">#{drugCode},</if>
+                <if test="drugName != null">#{drugName},</if>
+                <if test="specification != null">#{specification},</if>
+                <if test="unit != null">#{unit},</if>
+                <if test="quantity != null">#{quantity},</if>
+                <if test="unitPrice != null">#{unitPrice},</if>
+                <if test="amount != null">#{amount},</if>
+                <if test="receivedQuantity != null">#{receivedQuantity},</if>
+                <if test="remark != null">#{remark},</if>
+                <if test="createTime != null">#{createTime},</if>
+                <if test="updateTime != null">#{updateTime},</if>
+        </trim>
+    </insert>
+    <update id="updateByPrimaryKeySelective" parameterType="com.pharmacy.system.entity.PurchaseOrderDetail">
+        update purchase_order_detail
+        <set>
+                <if test="orderId != null">
+                    order_id = #{orderId},
+                </if>
+                <if test="drugId != null">
+                    drug_id = #{drugId},
+                </if>
+                <if test="drugCode != null">
+                    drug_code = #{drugCode},
+                </if>
+                <if test="drugName != null">
+                    drug_name = #{drugName},
+                </if>
+                <if test="specification != null">
+                    specification = #{specification},
+                </if>
+                <if test="unit != null">
+                    unit = #{unit},
+                </if>
+                <if test="quantity != null">
+                    quantity = #{quantity},
+                </if>
+                <if test="unitPrice != null">
+                    unit_price = #{unitPrice},
+                </if>
+                <if test="amount != null">
+                    amount = #{amount},
+                </if>
+                <if test="receivedQuantity != null">
+                    received_quantity = #{receivedQuantity},
+                </if>
+                <if test="remark != null">
+                    remark = #{remark},
+                </if>
+                <if test="createTime != null">
+                    create_time = #{createTime},
+                </if>
+                <if test="updateTime != null">
+                    update_time = #{updateTime},
+                </if>
+        </set>
+        where   id = #{id}
+    </update>
+    <update id="updateByPrimaryKey" parameterType="com.pharmacy.system.entity.PurchaseOrderDetail">
+        update purchase_order_detail
+        set
+            order_id =  #{orderId},
+            drug_id =  #{drugId},
+            drug_code =  #{drugCode},
+            drug_name =  #{drugName},
+            specification =  #{specification},
+            unit =  #{unit},
+            quantity =  #{quantity},
+            unit_price =  #{unitPrice},
+            amount =  #{amount},
+            received_quantity =  #{receivedQuantity},
+            remark =  #{remark},
+            create_time =  #{createTime},
+            update_time =  #{updateTime}
+        where   id = #{id}
+    </update>
+</mapper>

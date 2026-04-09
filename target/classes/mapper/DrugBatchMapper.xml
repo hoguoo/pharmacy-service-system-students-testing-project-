@@ -1,0 +1,389 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.DrugBatchMapper">
+    <resultMap id="LowStockResultMap" type="com.pharmacy.system.entity.dto.DrugBatchDTO">
+        <id property="id" column="id" />
+        <result property="batchNumber" column="batch_number" />
+        <result property="drugId" column="drug_id" />
+        <result property="drugName" column="drug_name" />
+        <result property="drugCode" column="drug_code" />
+        <result property="specification" column="specification" />
+        <result property="manufactureDate" column="manufacture_date" />
+        <result property="expiryDate" column="expiry_date" />
+        <result property="quantity" column="quantity" />
+        <result property="stockQuantity" column="stock_quantity" />
+        <result property="supplier" column="supplier" />
+        <result property="purchasePrice" column="purchase_price" />
+        <result property="unitPrice" column="unit_price" />
+        <result property="traceCodePrefix" column="trace_code_prefix" />
+        <result property="status" column="status" />
+        <result property="warehouseId" column="warehouse_id" />
+        <result property="warehouseName" column="warehouse_name" />
+        <result property="warehouseCode" column="warehouse_code" />
+        <result property="safetyStock" column="safety_stock" />
+        <result property="remark" column="remark" />
+        <result property="createTime" column="create_time" />
+        <result property="updateTime" column="update_time" />
+    </resultMap>
+
+    <!-- 查询库存不足批次（库存小于安全库存）- 基础版本 -->
+    <select id="selectLowStockBatches" resultMap="LowStockResultMap">
+        SELECT
+        db.id,
+        db.batch_number,
+        db.drug_id,
+        d.name as drug_name,
+        d.drug_code,
+        d.specification,
+        d.safety_stock,
+        d.unit_price,
+        db.manufacture_date,
+        db.expiry_date,
+        db.quantity,
+        db.stock_quantity,
+        db.supplier,
+        db.purchase_price,
+        db.trace_code_prefix,
+        db.status,
+        db.warehouse_id,
+        w.warehouse_name as warehouse_name,
+        w.warehouse_code as warehouse_code,
+        db.remark,
+        db.create_time,
+        db.updated_time as update_time
+        FROM drug_batch db
+        LEFT JOIN drug d ON db.drug_id = d.id AND d.is_deleted = 0
+        LEFT JOIN warehouse w ON db.warehouse_id = w.id AND w.is_deleted = 0
+        WHERE db.is_deleted = 0
+        AND db.status = 1
+        AND db.stock_quantity > 0
+        AND d.safety_stock IS NOT NULL
+        AND db.stock_quantity &lt; d.safety_stock  <!-- 库存小于安全库存 -->
+        ORDER BY
+        (d.safety_stock - db.stock_quantity) DESC,
+        db.expiry_date ASC
+    </select>
+
+
+    <!-- 根据你的 Warehouse 表结构调整后的版本 -->
+    <select id="selectLowStockBatchesWithDetails" resultMap="LowStockResultMap">
+        SELECT
+        db.id,
+        db.batch_number,
+        db.drug_id,
+        d.name as drug_name,
+        d.drug_code,
+        d.specification,
+        d.safety_stock,
+        d.unit_price,
+        db.manufacture_date,
+        db.expiry_date,
+        db.quantity,
+        db.stock_quantity,
+        db.supplier,
+        db.purchase_price,
+        db.trace_code_prefix,
+        db.status,
+        db.warehouse_id,
+        w.warehouse_name as warehouse_name,  <!-- 修正这里 -->
+        w.warehouse_code as warehouse_code,
+        db.remark,
+        db.create_time,
+        db.updated_time as update_time
+        FROM drug_batch db
+        LEFT JOIN drug d ON db.drug_id = d.id AND d.is_deleted = 0
+        LEFT JOIN warehouse w ON db.warehouse_id = w.id AND w.is_deleted = 0  <!-- 注意：根据你的 Warehouse 表结构调整 -->
+        WHERE db.is_deleted = 0
+        AND db.status = 1  -- 1-在库状态
+        AND db.stock_quantity > 0  -- 有库存
+        AND d.safety_stock IS NOT NULL  -- 安全库存有值
+        AND db.stock_quantity &lt; d.safety_stock -- 库存小于安全库存
+        ORDER BY
+        (d.safety_stock - db.stock_quantity) DESC,  -- 缺货程度降序
+        db.expiry_date ASC  -- 效期升序
+    </select>
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.DrugBatch">
+            <id property="id" column="id" />
+            <result property="batchNumber" column="batch_number" />
+            <result property="drugId" column="drug_id" />
+            <result property="manufactureDate" column="manufacture_date" />
+            <result property="expiryDate" column="expiry_date" />
+            <result property="quantity" column="quantity" />
+            <result property="supplier" column="supplier" />
+            <result property="traceCodePrefix" column="trace_code_prefix" />
+            <result property="status" column="status" />
+            <result property="createTime" column="create_time" />
+            <result property="warehouseId" column="warehouse_id" />
+            <result property="purchasePrice" column="purchase_price" />
+            <result property="stockQuantity" column="stock_quantity" />
+            <result property="remark" column="remark" />
+            <result property="isDeleted" column="is_deleted" />
+            <result property="createdBy" column="created_by" />
+            <result property="updatedBy" column="updated_by" />
+            <result property="updatedTime" column="updated_time" />
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id,batch_number,drug_id,manufacture_date,expiry_date,quantity,
+        supplier,trace_code_prefix,status,create_time,warehouse_id,
+        purchase_price,stock_quantity,remark,is_deleted,created_by,
+        updated_by,updated_time
+    </sql>
+
+    <select id="selectByPrimaryKey" parameterType="java.lang.Long" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List" />
+        from drug_batch
+        where  id = #{id} 
+    </select>
+
+    <delete id="deleteByPrimaryKey" parameterType="java.lang.Long">
+        delete from drug_batch
+        where  id = #{id} 
+    </delete>
+    <insert id="insert" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.DrugBatch" useGeneratedKeys="true">
+        insert into drug_batch
+        ( id,batch_number,drug_id,manufacture_date,expiry_date,quantity,
+        supplier,trace_code_prefix,status,create_time,warehouse_id,
+        purchase_price,stock_quantity,remark,is_deleted,created_by,
+        updated_by,updated_time)
+        values (#{id},#{batchNumber},#{drugId},#{manufactureDate},#{expiryDate},#{quantity},
+        #{supplier},#{traceCodePrefix},#{status},#{createTime},#{warehouseId},
+        #{purchasePrice},#{stockQuantity},#{remark},#{isDeleted},#{createdBy},
+        #{updatedBy},#{updatedTime})
+    </insert>
+    <insert id="insertSelective" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.DrugBatch" useGeneratedKeys="true">
+        insert into drug_batch
+        <trim prefix="(" suffix=")" suffixOverrides=",">
+                <if test="id != null">id,</if>
+                <if test="batchNumber != null">batch_number,</if>
+                <if test="drugId != null">drug_id,</if>
+                <if test="manufactureDate != null">manufacture_date,</if>
+                <if test="expiryDate != null">expiry_date,</if>
+                <if test="quantity != null">quantity,</if>
+                <if test="supplier != null">supplier,</if>
+                <if test="traceCodePrefix != null">trace_code_prefix,</if>
+                <if test="status != null">status,</if>
+                <if test="createTime != null">create_time,</if>
+                <if test="warehouseId != null">warehouse_id,</if>
+                <if test="purchasePrice != null">purchase_price,</if>
+                <if test="stockQuantity != null">stock_quantity,</if>
+                <if test="remark != null">remark,</if>
+                <if test="isDeleted != null">is_deleted,</if>
+                <if test="createdBy != null">created_by,</if>
+                <if test="updatedBy != null">updated_by,</if>
+                <if test="updatedTime != null">updated_time,</if>
+        </trim>
+        <trim prefix="values (" suffix=")" suffixOverrides=",">
+                <if test="id != null">#{id},</if>
+                <if test="batchNumber != null">#{batchNumber},</if>
+                <if test="drugId != null">#{drugId},</if>
+                <if test="manufactureDate != null">#{manufactureDate},</if>
+                <if test="expiryDate != null">#{expiryDate},</if>
+                <if test="quantity != null">#{quantity},</if>
+                <if test="supplier != null">#{supplier},</if>
+                <if test="traceCodePrefix != null">#{traceCodePrefix},</if>
+                <if test="status != null">#{status},</if>
+                <if test="createTime != null">#{createTime},</if>
+                <if test="warehouseId != null">#{warehouseId},</if>
+                <if test="purchasePrice != null">#{purchasePrice},</if>
+                <if test="stockQuantity != null">#{stockQuantity},</if>
+                <if test="remark != null">#{remark},</if>
+                <if test="isDeleted != null">#{isDeleted},</if>
+                <if test="createdBy != null">#{createdBy},</if>
+                <if test="updatedBy != null">#{updatedBy},</if>
+                <if test="updatedTime != null">#{updatedTime},</if>
+        </trim>
+    </insert>
+    <update id="updateByPrimaryKeySelective" parameterType="com.pharmacy.system.entity.DrugBatch">
+        update drug_batch
+        <set>
+                <if test="batchNumber != null">
+                    batch_number = #{batchNumber},
+                </if>
+                <if test="drugId != null">
+                    drug_id = #{drugId},
+                </if>
+                <if test="manufactureDate != null">
+                    manufacture_date = #{manufactureDate},
+                </if>
+                <if test="expiryDate != null">
+                    expiry_date = #{expiryDate},
+                </if>
+                <if test="quantity != null">
+                    quantity = #{quantity},
+                </if>
+                <if test="supplier != null">
+                    supplier = #{supplier},
+                </if>
+                <if test="traceCodePrefix != null">
+                    trace_code_prefix = #{traceCodePrefix},
+                </if>
+                <if test="status != null">
+                    status = #{status},
+                </if>
+                <if test="createTime != null">
+                    create_time = #{createTime},
+                </if>
+                <if test="warehouseId != null">
+                    warehouse_id = #{warehouseId},
+                </if>
+                <if test="purchasePrice != null">
+                    purchase_price = #{purchasePrice},
+                </if>
+                <if test="stockQuantity != null">
+                    stock_quantity = #{stockQuantity},
+                </if>
+                <if test="remark != null">
+                    remark = #{remark},
+                </if>
+                <if test="isDeleted != null">
+                    is_deleted = #{isDeleted},
+                </if>
+                <if test="createdBy != null">
+                    created_by = #{createdBy},
+                </if>
+                <if test="updatedBy != null">
+                    updated_by = #{updatedBy},
+                </if>
+                <if test="updatedTime != null">
+                    updated_time = #{updatedTime},
+                </if>
+        </set>
+        where   id = #{id} 
+    </update>
+    <update id="updateByPrimaryKey" parameterType="com.pharmacy.system.entity.DrugBatch">
+        update drug_batch
+        set 
+            batch_number =  #{batchNumber},
+            drug_id =  #{drugId},
+            manufacture_date =  #{manufactureDate},
+            expiry_date =  #{expiryDate},
+            quantity =  #{quantity},
+            supplier =  #{supplier},
+            trace_code_prefix =  #{traceCodePrefix},
+            status =  #{status},
+            create_time =  #{createTime},
+            warehouse_id =  #{warehouseId},
+            purchase_price =  #{purchasePrice},
+            stock_quantity =  #{stockQuantity},
+            remark =  #{remark},
+            is_deleted =  #{isDeleted},
+            created_by =  #{createdBy},
+            updated_by =  #{updatedBy},
+            updated_time =  #{updatedTime}
+        where   id = #{id} 
+    </update>
+    <!-- 根据追溯码前缀查询批次信息 -->
+    <select id="selectByTraceCodePrefix" parameterType="string" resultType="com.pharmacy.system.entity.DrugBatch">
+        SELECT
+        id,
+        batch_number,
+        drug_id,
+        manufacture_date,
+        expiry_date,
+        quantity,
+        supplier,
+        trace_code_prefix,
+        status,
+        create_time,
+        warehouse_id,
+        purchase_price,
+        stock_quantity,
+        remark,
+        is_deleted
+        FROM drug_batch
+        WHERE #{traceCodePrefix} LIKE CONCAT(trace_code_prefix, '%')
+        AND is_deleted = 0
+        LIMIT 1
+    </select>
+    <!-- 查询药品可用批次（先进先出） -->
+    <select id="selectAvailableBatchesByDrug" resultType="com.pharmacy.system.entity.DrugBatch">
+        SELECT *
+        FROM drug_batch
+        WHERE drug_id = #{drugId}
+        AND status = 1
+        AND stock_quantity > 0
+        AND expiry_date >= CURDATE()
+        AND is_deleted = 0
+        ORDER BY expiry_date ASC, manufacture_date ASC
+        LIMIT #{limit}
+    </select>
+
+    <!-- 扣减单个批次库存（使用乐观锁） -->
+    <update id="deductBatchStock">
+        UPDATE drug_batch
+        SET stock_quantity = stock_quantity - #{quantity},
+        version = version + 1,
+        update_time = NOW(),
+        status = CASE
+        WHEN (stock_quantity - #{quantity}) &lt;= 0 THEN 2
+        ELSE status
+        END
+        WHERE id = #{batchId}
+        AND version = #{oldVersion}
+        AND stock_quantity >= #{quantity}
+    </update>
+
+    <!-- 批量扣减批次库存 -->
+    <update id="batchDeductStocks">
+        <foreach collection="list" item="item" separator=";">
+            UPDATE drug_batch
+            SET stock_quantity = stock_quantity - #{item.quantity},
+            version = version + 1,
+            update_time = NOW(),
+            status = CASE
+            WHEN (stock_quantity - #{item.quantity}) &lt;= 0 THEN 2
+            ELSE status
+            END
+            WHERE id = #{item.batchId}
+            AND version = #{item.oldVersion}
+            AND stock_quantity >= #{item.quantity}
+        </foreach>
+    </update>
+
+    <!-- 根据药品ID获取可用批次总库存 -->
+    <select id="getTotalAvailableStock" resultType="int">
+        SELECT IFNULL(SUM(stock_quantity), 0)
+        FROM drug_batch
+        WHERE drug_id = #{drugId}
+        AND status = 1
+        AND expiry_date >= CURDATE()
+        AND is_deleted = 0
+    </select>
+    <!-- 根据批次ID查询批次及关联信息 -->
+    <select id="selectBatchWithDetails" parameterType="long" resultType="map">
+        SELECT
+        b.*,
+        d.name as drug_name,
+        d.drug_code,
+        d.specification,
+        d.unit,
+        w.warehouse_name,
+        w.warehouse_code
+        FROM drug_batch b
+        LEFT JOIN drug d ON b.drug_id = d.id AND d.is_deleted = 0
+        LEFT JOIN warehouse w ON b.warehouse_id = w.id AND w.is_deleted = 0
+        WHERE b.id = #{batchId}
+        AND b.is_deleted = 0
+    </select>
+    <insert id="insertOrUpdate">
+        INSERT INTO drug_batch (
+        batch_number, drug_id, warehouse_id, stock_quantity,
+        manufacture_date, expiry_date, quantity, supplier,
+        trace_code_prefix, status, purchase_price, remark,
+        is_deleted, version, create_time, update_time
+        )
+        VALUES (
+        #{batch.batchNumber}, #{batch.drugId}, #{batch.warehouseId}, #{batch.stockQuantity},
+        #{batch.manufactureDate}, #{batch.expiryDate}, 0, #{batch.supplier},
+        #{batch.traceCodePrefix}, 1, #{batch.purchasePrice}, #{batch.remark},
+        0, 0, NOW(), NOW()
+        )
+        ON DUPLICATE KEY UPDATE
+        stock_quantity = stock_quantity + #{batch.stockQuantity},
+        update_time = NOW(),
+        version = version + 1
+    </insert>
+</mapper>

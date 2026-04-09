@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.DrugMapper">
+    <update id="batchUpdateStock">
+        <foreach collection="list" item="item" index="index" open="(" close=")" separator=",">
+            UPDATE drug
+            SET stock_quantity = #{item.stockQuantity}
+            WHERE id = #{item.id}
+        </foreach>
+    </update>
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.Drug">
+        <!-- 字段映射，根据您的实际字段调整 -->
+        <id property="id" column="id"/>
+        <result property="drugCode" column="drug_code"/>
+        <result property="name" column="name"/>
+        <result property="tradeName" column="trade_name"/>
+        <result property="specification" column="specification"/>
+        <result property="unit" column="unit"/>
+        <result property="manufacturer" column="manufacturer"/>
+        <result property="drugType" column="drug_type"/>
+        <result property="prescriptionType" column="prescription_type"/>
+        <result property="unitPrice" column="unit_price"/>
+        <result property="stockQuantity" column="stock_quantity"/>
+        <result property="safetyStock" column="safety_stock"/>
+        <result property="status" column="status"/>
+        <result property="createTime" column="create_time"/>
+        <result property="updateTime" column="update_time"/>
+        <result property="isDeleted" column="is_deleted"/>
+        <result property="version" column="version"/>
+        <result property="currentBatchId" column="current_batch_id"/>
+        <result property="expiryDate" column="expiry_date"/>
+        <result property="warehouseId" column="warehouse_id"/>
+        <result property="minStock" column="min_stock"/>
+        <result property="maxStock" column="max_stock"/>
+        <result property="createdBy" column="created_by"/>
+        <result property="updatedBy" column="updated_by"/>
+    </resultMap>
+
+    <!-- 根据ID查询药品（包括已逻辑删除的记录） -->
+    <select id="selectByIdIncludeDeleted" resultMap="BaseResultMap" parameterType="java.lang.Long">
+        SELECT
+            id, drug_code, name, trade_name, specification, unit, manufacturer,
+            drug_type, prescription_type, unit_price, stock_quantity, safety_stock,
+            status, create_time, update_time, is_deleted, version, current_batch_id,
+            expiry_date, warehouse_id, min_stock, max_stock, created_by, updated_by
+        FROM drug
+        WHERE id = #{id}
+    </select>
+    <!-- 扣减药品库存（使用乐观锁） -->
+    <update id="deductStock">
+        UPDATE drug
+        SET stock_quantity = stock_quantity - #{quantity},
+            version = version + 1,
+            update_time = NOW()
+        WHERE id = #{drugId}
+          AND version = #{oldVersion}
+          AND stock_quantity >= #{quantity}
+    </update>
+
+    <!-- 批量扣减药品库存 -->
+    <update id="batchDeductStocks">
+        <foreach collection="list" item="item" separator=";">
+            UPDATE drug
+            SET stock_quantity = stock_quantity - #{item.quantity},
+            version = version + 1,
+            update_time = NOW()
+            WHERE id = #{item.drugId}
+            AND version = #{item.oldVersion}
+            AND stock_quantity >= #{item.quantity}
+        </foreach>
+    </update>
+
+    <!-- 检查药品库存是否充足 -->
+    <select id="checkStockEnough" resultType="boolean">
+        SELECT CASE
+                   WHEN stock_quantity >= #{requiredQuantity} THEN 1
+                   ELSE 0
+                   END as enough
+        FROM drug
+        WHERE id = #{drugId}
+    </select>
+
+    <!-- 物理删除药品（直接从数据库删除） -->
+    <delete id="physicalDeleteById" parameterType="java.lang.Long">
+        DELETE FROM drug
+        WHERE id = #{id}
+    </delete>
+    <update id="restoreDrug">
+        UPDATE drug
+        SET
+        is_deleted = 0,
+        update_time = NOW()
+        WHERE id = #{id}
+        AND is_deleted = 1  <!-- 确保只恢复已删除的记录 -->
+    </update>
+</mapper>

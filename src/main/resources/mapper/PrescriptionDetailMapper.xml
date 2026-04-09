@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.PrescriptionDetailMapper">
+
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.PrescriptionDetail">
+            <id property="id" column="id" />
+            <result property="prescriptionId" column="prescription_id" />
+            <result property="drugId" column="drug_id" />
+            <result property="drugName" column="drug_name" />
+            <result property="specification" column="specification" />
+            <result property="unit" column="unit" />
+            <result property="unitPrice" column="unit_price" />
+            <result property="quantity" column="quantity" />
+            <result property="dosage" column="dosage" />
+            <result property="frequency" column="frequency" />
+            <result property="usageMethod" column="usage_method" />
+            <result property="duration" column="duration" />
+            <result property="totalDose" column="total_dose" />
+            <result property="remark" column="remark" />
+            <result property="sortOrder" column="sort_order" />
+            <result property="createdTime" column="created_time" />
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id,prescription_id,drug_id,drug_name,specification,unit,
+        unit_price,quantity,dosage,frequency,usage_method,
+        duration,total_dose,remark,sort_order,created_time
+    </sql>
+
+    <select id="selectByPrimaryKey" parameterType="java.lang.Long" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List" />
+        from prescription_detail
+        where  id = #{id}
+    </select>
+
+    <delete id="deleteByPrimaryKey" parameterType="java.lang.Long">
+        delete from prescription_detail
+        where  id = #{id}
+    </delete>
+    <insert id="insert" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.PrescriptionDetail" useGeneratedKeys="true">
+        insert into prescription_detail
+        ( id,prescription_id,drug_id,drug_name,specification,unit,
+        unit_price,quantity,dosage,frequency,usage_method,
+        duration,total_dose,remark,sort_order,created_time)
+        values (#{id},#{prescriptionId},#{drugId},#{drugName},#{specification},#{unit},
+        #{unitPrice},#{quantity},#{dosage},#{frequency},#{usageMethod},
+        #{duration},#{totalDose},#{remark},#{sortOrder},#{createdTime})
+    </insert>
+    <insert id="insertSelective" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.PrescriptionDetail" useGeneratedKeys="true">
+        insert into prescription_detail
+        <trim prefix="(" suffix=")" suffixOverrides=",">
+                <if test="id != null">id,</if>
+                <if test="prescriptionId != null">prescription_id,</if>
+                <if test="drugId != null">drug_id,</if>
+                <if test="drugName != null">drug_name,</if>
+                <if test="specification != null">specification,</if>
+                <if test="unit != null">unit,</if>
+                <if test="unitPrice != null">unit_price,</if>
+                <if test="quantity != null">quantity,</if>
+                <if test="dosage != null">dosage,</if>
+                <if test="frequency != null">frequency,</if>
+                <if test="usageMethod != null">usage_method,</if>
+                <if test="duration != null">duration,</if>
+                <if test="totalDose != null">total_dose,</if>
+                <if test="remark != null">remark,</if>
+                <if test="sortOrder != null">sort_order,</if>
+                <if test="createdTime != null">created_time,</if>
+        </trim>
+        <trim prefix="values (" suffix=")" suffixOverrides=",">
+                <if test="id != null">#{id},</if>
+                <if test="prescriptionId != null">#{prescriptionId},</if>
+                <if test="drugId != null">#{drugId},</if>
+                <if test="drugName != null">#{drugName},</if>
+                <if test="specification != null">#{specification},</if>
+                <if test="unit != null">#{unit},</if>
+                <if test="unitPrice != null">#{unitPrice},</if>
+                <if test="quantity != null">#{quantity},</if>
+                <if test="dosage != null">#{dosage},</if>
+                <if test="frequency != null">#{frequency},</if>
+                <if test="usageMethod != null">#{usageMethod},</if>
+                <if test="duration != null">#{duration},</if>
+                <if test="totalDose != null">#{totalDose},</if>
+                <if test="remark != null">#{remark},</if>
+                <if test="sortOrder != null">#{sortOrder},</if>
+                <if test="createdTime != null">#{createdTime},</if>
+        </trim>
+    </insert>
+    <update id="updateByPrimaryKeySelective" parameterType="com.pharmacy.system.entity.PrescriptionDetail">
+        update prescription_detail
+        <set>
+                <if test="prescriptionId != null">
+                    prescription_id = #{prescriptionId},
+                </if>
+                <if test="drugId != null">
+                    drug_id = #{drugId},
+                </if>
+                <if test="drugName != null">
+                    drug_name = #{drugName},
+                </if>
+                <if test="specification != null">
+                    specification = #{specification},
+                </if>
+                <if test="unit != null">
+                    unit = #{unit},
+                </if>
+                <if test="unitPrice != null">
+                    unit_price = #{unitPrice},
+                </if>
+                <if test="quantity != null">
+                    quantity = #{quantity},
+                </if>
+                <if test="dosage != null">
+                    dosage = #{dosage},
+                </if>
+                <if test="frequency != null">
+                    frequency = #{frequency},
+                </if>
+                <if test="usageMethod != null">
+                    usage_method = #{usageMethod},
+                </if>
+                <if test="duration != null">
+                    duration = #{duration},
+                </if>
+                <if test="totalDose != null">
+                    total_dose = #{totalDose},
+                </if>
+                <if test="remark != null">
+                    remark = #{remark},
+                </if>
+                <if test="sortOrder != null">
+                    sort_order = #{sortOrder},
+                </if>
+                <if test="createdTime != null">
+                    created_time = #{createdTime},
+                </if>
+        </set>
+        where   id = #{id}
+    </update>
+    <!-- 根据处方ID查询明细 -->
+    <select id="selectByPrescriptionId" resultType="com.pharmacy.system.entity.PrescriptionDetail">
+        SELECT pd.*, d.name as drug_name, d.drug_code
+        FROM prescription_detail pd
+        LEFT JOIN drug d ON pd.drug_id = d.id
+        WHERE pd.prescription_id = #{prescriptionId}
+        AND pd.is_deleted = 0
+        ORDER BY pd.sort_order ASC
+    </select>
+
+    <!-- 批量插入处方明细 -->
+    <insert id="insertBatch">
+        INSERT INTO prescription_detail (
+        prescription_id, drug_id, drug_name, drug_code,
+        specification, unit, unit_price, quantity,
+        dosage, frequency, usage_method, duration,
+        total_dose, batch_id, batch_number, expiry_date,
+        amount, remark, sort_order, is_deleted,
+        create_time, update_time
+        ) VALUES
+        <foreach collection="list" item="item" separator=",">
+            (
+            #{item.prescriptionId}, #{item.drugId}, #{item.drugName},
+            #{item.drugCode}, #{item.specification}, #{item.unit},
+            #{item.unitPrice}, #{item.quantity}, #{item.dosage},
+            #{item.frequency}, #{item.usageMethod}, #{item.duration},
+            #{item.totalDose}, #{item.batchId}, #{item.batchNumber},
+            #{item.expiryDate}, #{item.amount}, #{item.remark},
+            #{item.sortOrder}, 0, NOW(), NOW()
+            )
+        </foreach>
+    </insert>
+
+    <!-- 更新批次信息 -->
+    <update id="updateBatchInfo">
+        UPDATE prescription_detail
+        SET batch_id = #{batchId},
+        batch_number = #{batchNumber},
+        expiry_date = #{expiryDate},
+        remark = CONCAT(IFNULL(remark, ''), #{batchRemark}),
+        update_time = NOW()
+        WHERE id = #{id}
+        AND is_deleted = 0
+    </update>
+
+    <!-- 根据处方ID获取药品ID列表 -->
+    <select id="selectDrugIdsByPrescriptionId" resultType="java.lang.Long">
+        SELECT DISTINCT drug_id
+        FROM prescription_detail
+        WHERE prescription_id = #{prescriptionId}
+        AND is_deleted = 0
+    </select>
+
+    <!-- 计算处方总金额 -->
+    <select id="calculateTotalAmount" resultType="java.math.BigDecimal">
+        SELECT SUM(unit_price * quantity)
+        FROM prescription_detail
+        WHERE prescription_id = #{prescriptionId}
+        AND is_deleted = 0
+    </select>
+
+    <!-- 检查处方明细中是否有药品 -->
+    <select id="checkHasDrug" resultType="java.lang.Boolean">
+        SELECT COUNT(*) > 0
+        FROM prescription_detail
+        WHERE prescription_id = #{prescriptionId}
+        AND drug_id = #{drugId}
+        AND is_deleted = 0
+    </select>
+    <update id="updateByPrimaryKey" parameterType="com.pharmacy.system.entity.PrescriptionDetail">
+        update prescription_detail
+        set
+            prescription_id =  #{prescriptionId},
+            drug_id =  #{drugId},
+            drug_name =  #{drugName},
+            specification =  #{specification},
+            unit =  #{unit},
+            unit_price =  #{unitPrice},
+            quantity =  #{quantity},
+            dosage =  #{dosage},
+            frequency =  #{frequency},
+            usage_method =  #{usageMethod},
+            duration =  #{duration},
+            total_dose =  #{totalDose},
+            remark =  #{remark},
+            sort_order =  #{sortOrder},
+            created_time =  #{createdTime}
+        where   id = #{id}
+    </update>
+</mapper>

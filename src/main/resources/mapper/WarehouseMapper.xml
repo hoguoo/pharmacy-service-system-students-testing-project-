@@ -1,0 +1,282 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.WarehouseMapper">
+
+    <resultMap id="WarehouseResultMap" type="com.pharmacy.system.entity.Warehouse">
+        <id column="id" property="id"/>
+        <result column="warehouse_code" property="warehouseCode"/>
+        <result column="warehouse_name" property="warehouseName"/>
+        <result column="location" property="location"/>
+        <result column="capacity" property="capacity"/>
+        <result column="current_quantity" property="currentQuantity"/>
+        <result column="available_capacity" property="availableCapacity"/>
+        <result column="status" property="status"/>
+        <result column="manager" property="manager"/>
+        <result column="phone" property="phone"/>
+        <result column="remark" property="remark"/>
+        <result column="is_deleted" property="isDeleted"/>
+        <result column="create_time" property="createTime"/>
+        <result column="update_time" property="updateTime"/>
+        <result column="created_by" property="createdBy"/>
+        <result column="updated_by" property="updatedBy"/>
+    </resultMap>
+
+    <resultMap id="WarehouseCapacityVOResultMap" type="com.pharmacy.system.entity.vo.WarehouseCapacityVO">
+        <result column="warehouse_id" property="warehouseId"/>
+        <result column="warehouse_name" property="warehouseName"/>
+        <result column="capacity" property="capacity"/>
+        <result column="current_quantity" property="currentQuantity"/>
+        <result column="available_capacity" property="availableCapacity"/>
+        <result column="usage_rate" property="usageRate"/>
+        <result column="usage_level" property="usageLevel"/>
+    </resultMap>
+
+    <resultMap id="WarehouseStockSummaryVOResultMap" type="com.pharmacy.system.entity.vo.WarehouseStockSummaryVO">
+        <result column="total_drugs" property="totalDrugs"/>
+        <result column="total_quantity" property="totalQuantity"/>
+        <result column="total_value" property="totalValue"/>
+        <result column="below_safety_stock" property="belowSafetyStock"/>
+        <result column="above_max_stock" property="aboveMaxStock"/>
+    </resultMap>
+
+
+    <update id="refreshWarehouseStockFromBatches">
+        <!-- 使用 ON DUPLICATE KEY UPDATE 或者使用 UPDATE + INSERT -->
+        <!-- 方法一：使用 INSERT ... ON DUPLICATE KEY UPDATE -->
+        INSERT INTO warehouse_drug_stock (
+        warehouse_id,
+        drug_id,
+        stock_quantity,
+        safety_stock,
+        max_stock,
+        stock_value,
+        version,
+        create_time,
+        update_time
+        )
+        SELECT
+        db.warehouse_id,
+        db.drug_id,
+        SUM(db.stock_quantity) as stock_quantity,
+        COALESCE(d.safety_stock, 0) as safety_stock,
+        COALESCE(d.max_stock, 0) as max_stock,
+        SUM(db.stock_quantity) * COALESCE(d.unit_price, 0) as stock_value,
+        0 as version,
+        NOW() as create_time,
+        NOW() as update_time
+        FROM drug_batch db
+        LEFT JOIN drug d ON db.drug_id = d.id AND d.is_deleted = 0
+        WHERE db.is_deleted = 0
+        AND db.status = 1  -- 只在库状态的批次
+        AND db.stock_quantity > 0
+        AND db.expiry_date >= CURDATE()
+        <if test="warehouseId != null">
+            AND db.warehouse_id = #{warehouseId}
+        </if>
+        <if test="drugId != null">
+            AND db.drug_id = #{drugId}
+        </if>
+        GROUP BY db.warehouse_id, db.drug_id
+        HAVING SUM(db.stock_quantity) > 0
+        ON DUPLICATE KEY UPDATE
+        stock_quantity = VALUES(stock_quantity),
+        safety_stock = VALUES(safety_stock),
+        max_stock = VALUES(max_stock),
+        stock_value = VALUES(stock_value),
+        update_time = NOW(),
+        version = version + 1
+    </update>
+    <select id="analyzeStockDifferences" resultType="java.util.Map">
+        <!-- 在这里编写你的库存差异分析 SQL -->
+        SELECT
+        w.id AS warehouse_id,
+        w.warehouse_code,
+        w.warehouse_name,
+        d.id AS drug_id,
+        d.drug_code,
+        d.name AS drug_name,
+        wds.stock_quantity AS warehouse_stock,
+        (SELECT COALESCE(SUM(stock_quantity), 0)
+        FROM drug_batch
+        WHERE drug_id = d.id
+        AND warehouse_id = w.id
+        AND is_deleted = 0
+        AND status = 1) AS batch_stock,
+        wds.stock_quantity - (SELECT COALESCE(SUM(stock_quantity), 0)
+        FROM drug_batch
+        WHERE drug_id = d.id
+        AND warehouse_id = w.id
+        AND is_deleted = 0
+        AND status = 1) AS difference
+        FROM warehouse_drug_stock wds
+        JOIN warehouse w ON wds.warehouse_id = w.id
+        JOIN drug d ON wds.drug_id = d.id
+        WHERE wds.stock_quantity != (SELECT COALESCE(SUM(stock_quantity), 0)
+        FROM drug_batch
+        WHERE drug_id = d.id
+        AND warehouse_id = w.id
+        AND is_deleted = 0
+        AND status = 1)
+        AND w.is_deleted = 0
+        AND d.is_deleted = 0
+    </select>
+    <!-- 更新仓库总库存 -->
+    <update id="updateWarehouseTotalStock">
+        UPDATE warehouse w
+        SET w.current_quantity = (
+            SELECT COALESCE(SUM(stock_quantity), 0)
+            FROM warehouse_drug_stock wds
+            WHERE wds.warehouse_id = w.id
+        ),
+            w.update_time = NOW()
+        WHERE w.is_deleted = 0
+    </update>
+    <!-- 分页查询仓库列表 -->
+    <select id="selectWarehousePage" resultMap="WarehouseResultMap">
+        SELECT *
+        FROM warehouse
+        WHERE is_deleted = 0
+        <if test="query.warehouseCode != null and query.warehouseCode != ''">
+            AND warehouse_code IS NOT NULL
+            AND warehouse_code != ''
+            AND warehouse_code LIKE CONCAT('%', #{query.warehouseCode}, '%')
+        </if>
+        <if test="query.warehouseName != null and query.warehouseName != ''">
+            AND warehouse_name LIKE CONCAT('%', #{query.warehouseName}, '%')
+        </if>
+        <if test="query.status != null">
+            AND status = #{query.status}
+        </if>
+        <if test="query.manager != null and query.manager != ''">
+            AND manager LIKE CONCAT('%', #{query.manager}, '%')
+        </if>
+        ORDER BY
+        <choose>
+            <when test="query.orderBy == 'warehouse_code'">warehouse_code</when>
+            <when test="query.orderBy == 'warehouse_name'">warehouse_name</when>
+            <when test="query.orderBy == 'capacity'">capacity</when>
+            <when test="query.orderBy == 'current_quantity'">current_quantity</when>
+            <otherwise>create_time</otherwise>
+        </choose>
+        <choose>
+            <when test="query.orderType == 'asc'">ASC</when>
+            <otherwise>DESC</otherwise>
+        </choose>
+    </select>
+
+    <!-- 根据仓库编码查询 -->
+    <select id="selectByWarehouseCode" resultMap="WarehouseResultMap">
+        SELECT *
+        FROM warehouse
+        WHERE warehouse_code = #{warehouseCode}
+          AND is_deleted = 0
+    </select>
+
+    <!-- 查询可用仓库（状态正常且容量未满） -->
+    <select id="selectAvailableWarehouses" resultMap="WarehouseResultMap">
+        SELECT *
+        FROM warehouse
+        WHERE is_deleted = 0
+          AND status = 1
+          AND current_quantity <![CDATA[<]]> capacity
+        ORDER BY available_capacity DESC
+    </select>
+
+    <!-- 查询仓库容量信息 -->
+    <select id="selectWarehouseCapacity" resultMap="WarehouseCapacityVOResultMap">
+        SELECT
+            id as warehouse_id,
+            warehouse_name,
+            capacity,
+            current_quantity,
+            available_capacity,
+            ROUND((current_quantity * 100.0 / NULLIF(capacity, 0)), 2) as usage_rate,
+            CASE
+                WHEN current_quantity * 100.0 / NULLIF(capacity, 0) >= 90 THEN '危险'
+                WHEN current_quantity * 100.0 / NULLIF(capacity, 0) >= 80 THEN '警告'
+                ELSE '正常'
+                END as usage_level
+        FROM warehouse
+        WHERE id = #{warehouseId}
+          AND is_deleted = 0
+    </select>
+
+    <!-- 查询所有仓库容量信息 -->
+    <select id="selectAllWarehouseCapacity" resultMap="WarehouseCapacityVOResultMap">
+        SELECT
+            id as warehouse_id,
+            warehouse_name,
+            capacity,
+            current_quantity,
+            available_capacity,
+            ROUND((current_quantity * 100.0 / NULLIF(capacity, 0)), 2) as usage_rate,
+            CASE
+                WHEN current_quantity * 100.0 / NULLIF(capacity, 0) >= 90 THEN '危险'
+                WHEN current_quantity * 100.0 / NULLIF(capacity, 0) >= 80 THEN '警告'
+                ELSE '正常'
+                END as usage_level
+        FROM warehouse
+        WHERE is_deleted = 0
+        ORDER BY usage_rate DESC
+    </select>
+
+    <!-- 查询仓库库存汇总 -->
+    <select id="selectWarehouseStockSummary" resultMap="WarehouseStockSummaryVOResultMap">
+        SELECT
+            COUNT(DISTINCT drug_id) as total_drugs,
+            COALESCE(SUM(stock_quantity), 0) as total_quantity,
+            COALESCE(SUM(stock_value), 0) as total_value,
+            SUM(CASE WHEN stock_quantity <![CDATA[<]]> safety_stock THEN 1 ELSE 0 END) as below_safety_stock,
+            SUM(CASE WHEN max_stock IS NOT NULL AND stock_quantity > max_stock THEN 1 ELSE 0 END) as above_max_stock
+        FROM warehouse_drug_stock
+        WHERE warehouse_id = #{warehouseId}
+    </select>
+
+    <!-- 更新仓库当前库存数量 -->
+    <update id="updateCurrentQuantity">
+        UPDATE warehouse
+        SET current_quantity = current_quantity + #{quantityChange},
+            update_time = NOW()
+        WHERE id = #{warehouseId}
+          AND is_deleted = 0
+          AND current_quantity + #{quantityChange} >= 0
+          AND current_quantity + #{quantityChange} <![CDATA[<=]]> capacity
+    </update>
+    <!-- 删除仓库中无有效批次的药品库存记录 -->
+    <delete id="deleteInvalidStockRecords">
+        DELETE FROM warehouse_drug_stock
+        WHERE NOT EXISTS (
+        SELECT 1 FROM drug_batch db
+        WHERE db.warehouse_id = warehouse_drug_stock.warehouse_id
+        AND db.drug_id = warehouse_drug_stock.drug_id
+        AND db.is_deleted = 0
+        AND db.status = 1
+        AND db.stock_quantity > 0
+        <if test="warehouseId != null">
+            AND db.warehouse_id = #{warehouseId}
+        </if>
+        <if test="drugId != null">
+            AND db.drug_id = #{drugId}
+        </if>
+        )
+        <if test="warehouseId != null">
+            AND warehouse_id = #{warehouseId}
+        </if>
+        <if test="drugId != null">
+            AND drug_id = #{drugId}
+        </if>
+    </delete>
+    <!-- 检查仓库容量是否足够 -->
+    <select id="checkWarehouseCapacity" resultType="int">
+        SELECT
+            CASE
+                WHEN available_capacity >= #{requiredCapacity} THEN 1
+                ELSE 0
+                END
+        FROM warehouse
+        WHERE id = #{warehouseId}
+          AND is_deleted = 0
+          AND status = 1
+    </select>
+
+</mapper>

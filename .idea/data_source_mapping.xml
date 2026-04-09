@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="DataSourcePerFileMappings">
+    <file url="file://$PROJECT_DIR$/src/main/java/com/pharmacy/system/mapper/DrugWarningMapper.java" value="08ae0809-82ca-40cb-9b22-f14d0ec3e5c6" />
+    <file url="file://$PROJECT_DIR$/src/main/java/com/pharmacy/system/mapper/PrescriptionDetailMapper.java" value="08ae0809-82ca-40cb-9b22-f14d0ec3e5c6" />
+    <file url="file://$PROJECT_DIR$/src/main/resources/mapper/WarehouseDrugStockMapper.xml" value="08ae0809-82ca-40cb-9b22-f14d0ec3e5c6" />
+    <file url="file://$PROJECT_DIR$/src/main/resources/mapper/WarehouseMapper.xml" value="08ae0809-82ca-40cb-9b22-f14d0ec3e5c6" />
+  </component>
+</project>

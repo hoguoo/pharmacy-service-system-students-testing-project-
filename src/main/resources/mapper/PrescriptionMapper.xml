@@ -1,0 +1,409 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.PrescriptionMapper">
+
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.Prescription">
+            <id property="id" column="id" />
+            <result property="prescriptionNo" column="prescription_no" />
+            <result property="doctorId" column="doctor_id" />
+            <result property="patientName" column="patient_name" />
+            <result property="patientAge" column="patient_age" />
+            <result property="patientGender" column="patient_gender" />
+            <result property="patientWeight" column="patient_weight" />
+            <result property="patientHeight" column="patient_height" />
+            <result property="allergyHistory" column="allergy_history" />
+            <result property="diagnosis" column="diagnosis" />
+            <result property="department" column="department" />
+            <result property="prescriptionDate" column="prescription_date" />
+            <result property="validDays" column="valid_days" />
+            <result property="status" column="status" />
+            <result property="auditReport" column="audit_report" />
+            <result property="auditPharmacistId" column="audit_pharmacist_id" />
+            <result property="auditTime" column="audit_time" />
+            <result property="dispensePharmacistId" column="dispense_pharmacist_id" />
+            <result property="dispenseTime" column="dispense_time" />
+            <result property="totalAmount" column="total_amount" />
+            <result property="remark" column="remark" />
+            <result property="createdBy" column="created_by" />
+            <result property="createdTime" column="created_time" />
+            <result property="updatedBy" column="updated_by" />
+            <result property="updatedTime" column="updated_time" />
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id,prescription_no,doctor_id,patient_name,patient_age,patient_gender,
+        patient_weight,patient_height,allergy_history,diagnosis,department,
+        prescription_date,valid_days,status,audit_report,audit_pharmacist_id,
+        audit_time,dispense_pharmacist_id,dispense_time,total_amount,remark,
+        created_by,created_time,updated_by,updated_time
+    </sql>
+    <!-- 分页查询处方 -->
+    <select id="selectPrescriptionPage" resultType="com.pharmacy.system.entity.Prescription">
+        SELECT *
+        FROM prescription
+        WHERE is_deleted = 0
+        <if test="prescriptionNo != null and prescriptionNo != ''">
+            AND prescription_no LIKE CONCAT('%', #{prescriptionNo}, '%')
+        </if>
+        <if test="patientName != null and patientName != ''">
+            AND patient_name LIKE CONCAT('%', #{patientName}, '%')
+        </if>
+        <if test="status != null">
+            AND status = #{status}
+        </if>
+        <if test="doctorId != null">
+            AND doctor_id = #{doctorId}
+        </if>
+        <if test="startDate != null">
+            AND prescription_date >= #{startDate}
+        </if>
+        <if test="endDate != null">
+            AND prescription_date &lt;= #{endDate}
+        </if>
+        ORDER BY create_time DESC
+    </select>
+
+    <!-- 统计今日处方情况 -->
+    <select id="countTodayPrescriptions" resultType="java.util.Map">
+        SELECT
+        status,
+        COUNT(*) as count,
+        GROUP_CONCAT(prescription_no) as prescription_nos,
+        SUM(total_amount) as total_amount
+        FROM prescription
+        WHERE DATE(create_time) = CURDATE()
+        AND is_deleted = 0
+        GROUP BY status
+    </select>
+
+    <!-- 查询待审核处方列表 -->
+    <select id="selectPendingReviewList" resultType="com.pharmacy.system.entity.Prescription">
+        SELECT p.*, u.real_name as doctor_name
+        FROM prescription p
+        LEFT JOIN sys_user u ON p.doctor_id = u.id
+        WHERE p.status = 1  -- 1:待审核
+        AND p.is_deleted = 0
+        ORDER BY p.create_time ASC
+    </select>
+
+    <!-- 查询待发药处方列表 -->
+    <select id="selectReadyToDispenseList" resultType="com.pharmacy.system.entity.Prescription">
+        SELECT p.*,
+        u1.real_name as doctor_name,
+        u2.real_name as audit_pharmacist_name
+        FROM prescription p
+        LEFT JOIN sys_user u1 ON p.doctor_id = u1.id
+        LEFT JOIN sys_user u2 ON p.audit_pharmacist_id = u2.id
+        WHERE p.status = 2  -- 2:已审核
+        AND p.is_deleted = 0
+        ORDER BY p.audit_time ASC
+    </select>
+
+    <!-- 根据患者姓名查询处方 -->
+    <select id="selectByPatientName" resultType="com.pharmacy.system.entity.Prescription">
+        SELECT p.*, u.real_name as doctor_name
+        FROM prescription p
+        LEFT JOIN sys_user u ON p.doctor_id = u.id
+        WHERE p.patient_name LIKE CONCAT('%', #{patientName}, '%')
+        AND p.is_deleted = 0
+        ORDER BY p.create_time DESC
+    </select>
+
+    <!-- 根据医生ID查询处方 -->
+    <select id="selectByDoctorId" resultType="com.pharmacy.system.entity.Prescription">
+        SELECT p.*, u.real_name as doctor_name
+        FROM prescription p
+        LEFT JOIN sys_user u ON p.doctor_id = u.id
+        WHERE p.doctor_id = #{doctorId}
+        AND p.is_deleted = 0
+        ORDER BY p.create_time DESC
+    </select>
+
+    <!-- 批量更新处方状态 -->
+    <update id="batchUpdateStatus">
+        UPDATE prescription
+        SET status = #{status},
+        update_time = NOW()
+        WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+        AND is_deleted = 0
+    </update>
+
+    <!-- 获取处方中的药品ID列表 -->
+    <select id="selectDrugIdsByPrescriptionId" resultType="java.lang.Long">
+        SELECT DISTINCT drug_id
+        FROM prescription_detail
+        WHERE prescription_id = #{prescriptionId}
+        AND is_deleted = 0
+    </select>
+
+    <!-- 更新处方总金额 -->
+    <update id="updateTotalAmount">
+        UPDATE prescription p
+        SET p.total_amount = (
+        SELECT SUM(pd.unit_price * pd.quantity)
+        FROM prescription_detail pd
+        WHERE pd.prescription_id = #{prescriptionId}
+        AND pd.is_deleted = 0
+        ),
+        p.update_time = NOW()
+        WHERE p.id = #{prescriptionId}
+        AND p.is_deleted = 0
+    </update>
+
+    <!-- 按状态统计处方数量 -->
+    <select id="countByStatus" resultType="java.util.Map">
+        SELECT
+        status,
+        COUNT(*) as count
+        FROM prescription
+        WHERE is_deleted = 0
+        GROUP BY status
+        ORDER BY status
+    </select>
+
+    <!-- 检查处方是否可以发药 -->
+    <select id="checkCanDispense" resultType="java.lang.Boolean">
+        SELECT
+        CASE
+        WHEN p.status != 2 THEN FALSE  -- 状态不是已审核
+        WHEN EXISTS (
+        SELECT 1
+        FROM prescription_detail pd
+        JOIN drug d ON pd.drug_id = d.id
+        WHERE pd.prescription_id = #{prescriptionId}
+        AND d.stock_quantity &lt; pd.quantity
+        AND d.is_deleted = 0
+        ) THEN FALSE  -- 库存不足
+        ELSE TRUE
+        END as can_dispense
+        FROM prescription p
+        WHERE p.id = #{prescriptionId}
+        AND p.is_deleted = 0
+    </select>
+
+    <!-- 逻辑删除处方 -->
+    <update id="logicalDeleteById">
+        UPDATE prescription
+        SET is_deleted = 1,
+        update_time = NOW(),
+        updated_by = #{operatorId}
+        WHERE id = #{id}
+    </update>
+
+    <!-- 恢复已删除的处方 -->
+    <update id="restoreById">
+        UPDATE prescription
+        SET is_deleted = 0,
+        update_time = NOW(),
+        updated_by = #{operatorId}
+        WHERE id = #{id}
+    </update>
+    <select id="selectByPrimaryKey" parameterType="java.lang.Long" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List" />
+        from prescription
+        where  id = #{id} 
+    </select>
+
+    <delete id="deleteByPrimaryKey" parameterType="java.lang.Long">
+        delete from prescription
+        where  id = #{id} 
+    </delete>
+    <insert id="insert" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.Prescription" useGeneratedKeys="true">
+        insert into prescription
+        ( id,prescription_no,doctor_id,patient_name,patient_age,patient_gender,
+        patient_weight,patient_height,allergy_history,diagnosis,department,
+        prescription_date,valid_days,status,audit_report,audit_pharmacist_id,
+        audit_time,dispense_pharmacist_id,dispense_time,total_amount,remark,
+        created_by,created_time,updated_by,updated_time)
+        values (#{id},#{prescriptionNo},#{doctorId},#{patientName},#{patientAge},#{patientGender},
+        #{patientWeight},#{patientHeight},#{allergyHistory},#{diagnosis},#{department},
+        #{prescriptionDate},#{validDays},#{status},#{auditReport},#{auditPharmacistId},
+        #{auditTime},#{dispensePharmacistId},#{dispenseTime},#{totalAmount},#{remark},
+        #{createdBy},#{createdTime},#{updatedBy},#{updatedTime})
+    </insert>
+    <insert id="insertSelective" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.Prescription" useGeneratedKeys="true">
+        insert into prescription
+        <trim prefix="(" suffix=")" suffixOverrides=",">
+                <if test="id != null">id,</if>
+                <if test="prescriptionNo != null">prescription_no,</if>
+                <if test="doctorId != null">doctor_id,</if>
+                <if test="patientName != null">patient_name,</if>
+                <if test="patientAge != null">patient_age,</if>
+                <if test="patientGender != null">patient_gender,</if>
+                <if test="patientWeight != null">patient_weight,</if>
+                <if test="patientHeight != null">patient_height,</if>
+                <if test="allergyHistory != null">allergy_history,</if>
+                <if test="diagnosis != null">diagnosis,</if>
+                <if test="department != null">department,</if>
+                <if test="prescriptionDate != null">prescription_date,</if>
+                <if test="validDays != null">valid_days,</if>
+                <if test="status != null">status,</if>
+                <if test="auditReport != null">audit_report,</if>
+                <if test="auditPharmacistId != null">audit_pharmacist_id,</if>
+                <if test="auditTime != null">audit_time,</if>
+                <if test="dispensePharmacistId != null">dispense_pharmacist_id,</if>
+                <if test="dispenseTime != null">dispense_time,</if>
+                <if test="totalAmount != null">total_amount,</if>
+                <if test="remark != null">remark,</if>
+                <if test="createdBy != null">created_by,</if>
+                <if test="createdTime != null">created_time,</if>
+                <if test="updatedBy != null">updated_by,</if>
+                <if test="updatedTime != null">updated_time,</if>
+        </trim>
+        <trim prefix="values (" suffix=")" suffixOverrides=",">
+                <if test="id != null">#{id},</if>
+                <if test="prescriptionNo != null">#{prescriptionNo},</if>
+                <if test="doctorId != null">#{doctorId},</if>
+                <if test="patientName != null">#{patientName},</if>
+                <if test="patientAge != null">#{patientAge},</if>
+                <if test="patientGender != null">#{patientGender},</if>
+                <if test="patientWeight != null">#{patientWeight},</if>
+                <if test="patientHeight != null">#{patientHeight},</if>
+                <if test="allergyHistory != null">#{allergyHistory},</if>
+                <if test="diagnosis != null">#{diagnosis},</if>
+                <if test="department != null">#{department},</if>
+                <if test="prescriptionDate != null">#{prescriptionDate},</if>
+                <if test="validDays != null">#{validDays},</if>
+                <if test="status != null">#{status},</if>
+                <if test="auditReport != null">#{auditReport},</if>
+                <if test="auditPharmacistId != null">#{auditPharmacistId},</if>
+                <if test="auditTime != null">#{auditTime},</if>
+                <if test="dispensePharmacistId != null">#{dispensePharmacistId},</if>
+                <if test="dispenseTime != null">#{dispenseTime},</if>
+                <if test="totalAmount != null">#{totalAmount},</if>
+                <if test="remark != null">#{remark},</if>
+                <if test="createdBy != null">#{createdBy},</if>
+                <if test="createdTime != null">#{createdTime},</if>
+                <if test="updatedBy != null">#{updatedBy},</if>
+                <if test="updatedTime != null">#{updatedTime},</if>
+        </trim>
+    </insert>
+    <update id="updateByPrimaryKeySelective" parameterType="com.pharmacy.system.entity.Prescription">
+        update prescription
+        <set>
+                <if test="prescriptionNo != null">
+                    prescription_no = #{prescriptionNo},
+                </if>
+                <if test="doctorId != null">
+                    doctor_id = #{doctorId},
+                </if>
+                <if test="patientName != null">
+                    patient_name = #{patientName},
+                </if>
+                <if test="patientAge != null">
+                    patient_age = #{patientAge},
+                </if>
+                <if test="patientGender != null">
+                    patient_gender = #{patientGender},
+                </if>
+                <if test="patientWeight != null">
+                    patient_weight = #{patientWeight},
+                </if>
+                <if test="patientHeight != null">
+                    patient_height = #{patientHeight},
+                </if>
+                <if test="allergyHistory != null">
+                    allergy_history = #{allergyHistory},
+                </if>
+                <if test="diagnosis != null">
+                    diagnosis = #{diagnosis},
+                </if>
+                <if test="department != null">
+                    department = #{department},
+                </if>
+                <if test="prescriptionDate != null">
+                    prescription_date = #{prescriptionDate},
+                </if>
+                <if test="validDays != null">
+                    valid_days = #{validDays},
+                </if>
+                <if test="status != null">
+                    status = #{status},
+                </if>
+                <if test="auditReport != null">
+                    audit_report = #{auditReport},
+                </if>
+                <if test="auditPharmacistId != null">
+                    audit_pharmacist_id = #{auditPharmacistId},
+                </if>
+                <if test="auditTime != null">
+                    audit_time = #{auditTime},
+                </if>
+                <if test="dispensePharmacistId != null">
+                    dispense_pharmacist_id = #{dispensePharmacistId},
+                </if>
+                <if test="dispenseTime != null">
+                    dispense_time = #{dispenseTime},
+                </if>
+                <if test="totalAmount != null">
+                    total_amount = #{totalAmount},
+                </if>
+                <if test="remark != null">
+                    remark = #{remark},
+                </if>
+                <if test="createdBy != null">
+                    created_by = #{createdBy},
+                </if>
+                <if test="createdTime != null">
+                    created_time = #{createdTime},
+                </if>
+                <if test="updatedBy != null">
+                    updated_by = #{updatedBy},
+                </if>
+                <if test="updatedTime != null">
+                    updated_time = #{updatedTime},
+                </if>
+        </set>
+        where   id = #{id} 
+    </update>
+    <update id="updateByPrimaryKey" parameterType="com.pharmacy.system.entity.Prescription">
+        update prescription
+        set 
+            prescription_no =  #{prescriptionNo},
+            doctor_id =  #{doctorId},
+            patient_name =  #{patientName},
+            patient_age =  #{patientAge},
+            patient_gender =  #{patientGender},
+            patient_weight =  #{patientWeight},
+            patient_height =  #{patientHeight},
+            allergy_history =  #{allergyHistory},
+            diagnosis =  #{diagnosis},
+            department =  #{department},
+            prescription_date =  #{prescriptionDate},
+            valid_days =  #{validDays},
+            status =  #{status},
+            audit_report =  #{auditReport},
+            audit_pharmacist_id =  #{auditPharmacistId},
+            audit_time =  #{auditTime},
+            dispense_pharmacist_id =  #{dispensePharmacistId},
+            dispense_time =  #{dispenseTime},
+            total_amount =  #{totalAmount},
+            remark =  #{remark},
+            created_by =  #{createdBy},
+            created_time =  #{createdTime},
+            updated_by =  #{updatedBy},
+            updated_time =  #{updatedTime}
+        where   id = #{id} 
+    </update>
+    <select id="selectDailyCount" resultType="com.pharmacy.system.entity.vo.DailyPrescriptionCountVO">
+        SELECT
+        DATE(created_time) as date,
+        status,
+        COUNT(*) as count
+        FROM prescription
+        WHERE created_time >= DATE_SUB(CURDATE(), INTERVAL #{days} DAY)
+        <if test="statusList != null and statusList.size() > 0">
+            AND status IN
+            <foreach collection="statusList" item="status" open="(" separator="," close=")">
+                #{status}
+            </foreach>
+        </if>
+        GROUP BY DATE(created_time), status
+        ORDER BY date ASC
+    </select>
+</mapper>

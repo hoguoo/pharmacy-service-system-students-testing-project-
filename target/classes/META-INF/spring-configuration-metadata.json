@@ -1,0 +1,24 @@
+{
+  "groups": [
+    {
+      "name": "pharmacy.exception",
+      "type": "com.pharmacy.system.config.ExceptionProperties",
+      "sourceType": "com.pharmacy.system.config.ExceptionProperties"
+    }
+  ],
+  "properties": [
+    {
+      "name": "pharmacy.exception.log-level",
+      "type": "java.lang.String",
+      "description": "异常日志级别 可选值: error, warn, info, debug 默认值: warn",
+      "sourceType": "com.pharmacy.system.config.ExceptionProperties"
+    },
+    {
+      "name": "pharmacy.exception.show-detail",
+      "type": "java.lang.Boolean",
+      "description": "是否显示详细错误信息 默认值: false (生产环境)",
+      "sourceType": "com.pharmacy.system.config.ExceptionProperties"
+    }
+  ],
+  "hints": []
+}

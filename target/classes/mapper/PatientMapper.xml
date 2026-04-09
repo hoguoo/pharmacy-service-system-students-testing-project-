@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.PatientMapper">
+
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.Patient">
+            <id property="id" column="id" />
+            <result property="name" column="name" />
+            <result property="gender" column="gender" />
+            <result property="age" column="age" />
+            <result property="phone" column="phone" />
+            <result property="idCard" column="id_card" />
+            <result property="allergyHistory" column="allergy_history" />
+            <result property="medicalHistory" column="medical_history" />
+            <result property="createdTime" column="created_time" />
+            <result property="updatedTime" column="updated_time" />
+            <result property="isDeleted" column="is_deleted" />
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id,name,gender,age,phone,id_card,
+        allergy_history,medical_history,created_time,updated_time,is_deleted
+    </sql>
+
+    <select id="selectByPrimaryKey" parameterType="java.lang.Long" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List" />
+        from patient
+        where  id = #{id} 
+    </select>
+
+    <delete id="deleteByPrimaryKey" parameterType="java.lang.Long">
+        delete from patient
+        where  id = #{id} 
+    </delete>
+    <insert id="insert" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.Patient" useGeneratedKeys="true">
+        insert into patient
+        ( id,name,gender,age,phone,id_card,
+        allergy_history,medical_history,created_time,updated_time,is_deleted)
+        values (#{id},#{name},#{gender},#{age},#{phone},#{idCard},
+        #{allergyHistory},#{medicalHistory},#{createdTime},#{updatedTime},#{isDeleted})
+    </insert>
+    <insert id="insertSelective" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.Patient" useGeneratedKeys="true">
+        insert into patient
+        <trim prefix="(" suffix=")" suffixOverrides=",">
+                <if test="id != null">id,</if>
+                <if test="name != null">name,</if>
+                <if test="gender != null">gender,</if>
+                <if test="age != null">age,</if>
+                <if test="phone != null">phone,</if>
+                <if test="idCard != null">id_card,</if>
+                <if test="allergyHistory != null">allergy_history,</if>
+                <if test="medicalHistory != null">medical_history,</if>
+                <if test="createdTime != null">created_time,</if>
+                <if test="updatedTime != null">updated_time,</if>
+                <if test="isDeleted != null">is_deleted,</if>
+        </trim>
+        <trim prefix="values (" suffix=")" suffixOverrides=",">
+                <if test="id != null">#{id},</if>
+                <if test="name != null">#{name},</if>
+                <if test="gender != null">#{gender},</if>
+                <if test="age != null">#{age},</if>
+                <if test="phone != null">#{phone},</if>
+                <if test="idCard != null">#{idCard},</if>
+                <if test="allergyHistory != null">#{allergyHistory},</if>
+                <if test="medicalHistory != null">#{medicalHistory},</if>
+                <if test="createdTime != null">#{createdTime},</if>
+                <if test="updatedTime != null">#{updatedTime},</if>
+                <if test="isDeleted != null">#{isDeleted},</if>
+        </trim>
+    </insert>
+    <update id="updateByPrimaryKeySelective" parameterType="com.pharmacy.system.entity.Patient">
+        update patient
+        <set>
+                <if test="name != null">
+                    name = #{name},
+                </if>
+                <if test="gender != null">
+                    gender = #{gender},
+                </if>
+                <if test="age != null">
+                    age = #{age},
+                </if>
+                <if test="phone != null">
+                    phone = #{phone},
+                </if>
+                <if test="idCard != null">
+                    id_card = #{idCard},
+                </if>
+                <if test="allergyHistory != null">
+                    allergy_history = #{allergyHistory},
+                </if>
+                <if test="medicalHistory != null">
+                    medical_history = #{medicalHistory},
+                </if>
+                <if test="createdTime != null">
+                    created_time = #{createdTime},
+                </if>
+                <if test="updatedTime != null">
+                    updated_time = #{updatedTime},
+                </if>
+                <if test="isDeleted != null">
+                    is_deleted = #{isDeleted},
+                </if>
+        </set>
+        where   id = #{id} 
+    </update>
+    <update id="updateByPrimaryKey" parameterType="com.pharmacy.system.entity.Patient">
+        update patient
+        set 
+            name =  #{name},
+            gender =  #{gender},
+            age =  #{age},
+            phone =  #{phone},
+            id_card =  #{idCard},
+            allergy_history =  #{allergyHistory},
+            medical_history =  #{medicalHistory},
+            created_time =  #{createdTime},
+            updated_time =  #{updatedTime},
+            is_deleted =  #{isDeleted}
+        where   id = #{id} 
+    </update>
+</mapper>

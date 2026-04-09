@@ -1,0 +1,199 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.WarehouseTransferMapper">
+
+    <resultMap id="WarehouseTransferResultMap" type="com.pharmacy.system.entity.WarehouseTransfer">
+        <id column="id" property="id"/>
+        <result column="transfer_no" property="transferNo"/>
+        <result column="source_warehouse_id" property="sourceWarehouseId"/>
+        <result column="target_warehouse_id" property="targetWarehouseId"/>
+        <result column="drug_id" property="drugId"/>
+        <result column="batch_id" property="batchId"/>
+        <result column="transfer_quantity" property="transferQuantity"/>
+        <result column="transfer_reason" property="transferReason"/>
+        <result column="transfer_status" property="transferStatus"/>
+        <result column="operator_id" property="operatorId"/>
+        <result column="operator_name" property="operatorName"/>
+        <result column="is_deleted" property="isDeleted"/>
+        <result column="create_time" property="createTime"/>
+        <result column="update_time" property="updateTime"/>
+    </resultMap>
+
+    <resultMap id="WarehouseTransferVOResultMap" type="com.pharmacy.system.entity.vo.WarehouseTransferVO">
+        <id column="id" property="id"/>
+        <result column="transfer_no" property="transferNo"/>
+        <result column="source_warehouse_id" property="sourceWarehouseId"/>
+        <result column="target_warehouse_id" property="targetWarehouseId"/>
+        <result column="drug_id" property="drugId"/>
+        <result column="batch_id" property="batchId"/>
+        <result column="transfer_quantity" property="transferQuantity"/>
+        <result column="transfer_reason" property="transferReason"/>
+        <result column="transfer_status" property="transferStatus"/>
+        <result column="operator_id" property="operatorId"/>
+        <result column="operator_name" property="operatorName"/>
+        <result column="create_time" property="createTime"/>
+        <result column="update_time" property="updateTime"/>
+        <result column="drug_name" property="drugName"/>
+        <result column="drug_code" property="drugCode"/>
+        <result column="source_warehouse_name" property="sourceWarehouseName"/>
+        <result column="target_warehouse_name" property="targetWarehouseName"/>
+        <result column="batch_number" property="batchNumber"/>
+        <result column="status_desc" property="statusDesc"/>
+    </resultMap>
+
+    <!-- 分页查询调配记录 -->
+    <select id="selectTransferPage" resultMap="WarehouseTransferVOResultMap">
+        SELECT
+            t.*,
+            d.name as drug_name,
+            d.drug_code as drug_code,
+            sw.warehouse_name as source_warehouse_name,
+            tw.warehouse_name as target_warehouse_name,
+            b.batch_number as batch_number,
+            CASE t.transfer_status
+                WHEN 1 THEN '待执行'
+                WHEN 2 THEN '执行中'
+                WHEN 3 THEN '已完成'
+                WHEN 4 THEN '已取消'
+                ELSE '未知'
+            END as status_desc
+        FROM warehouse_transfer t
+        LEFT JOIN drug d ON t.drug_id = d.id AND d.is_deleted = 0
+        LEFT JOIN warehouse sw ON t.source_warehouse_id = sw.id AND sw.is_deleted = 0
+        LEFT JOIN warehouse tw ON t.target_warehouse_id = tw.id AND tw.is_deleted = 0
+        LEFT JOIN drug_batch b ON t.batch_id = b.id AND b.is_deleted = 0
+        WHERE t.is_deleted = 0
+        <if test="query.transferNo != null and query.transferNo != ''">
+            AND t.transfer_no LIKE CONCAT('%', #{query.transferNo}, '%')
+        </if>
+        <if test="query.sourceWarehouseId != null">
+            AND t.source_warehouse_id = #{query.sourceWarehouseId}
+        </if>
+        <if test="query.targetWarehouseId != null">
+            AND t.target_warehouse_id = #{query.targetWarehouseId}
+        </if>
+        <if test="query.drugId != null">
+            AND t.drug_id = #{query.drugId}
+        </if>
+        <if test="query.transferStatus != null">
+            AND t.transfer_status = #{query.transferStatus}
+        </if>
+        <if test="query.drugName != null and query.drugName != ''">
+            AND d.name LIKE CONCAT('%', #{query.drugName}, '%')
+        </if>
+        <if test="query.drugCode != null and query.drugCode != ''">
+            AND d.drug_code LIKE CONCAT('%', #{query.drugCode}, '%')
+        </if>
+        <if test="query.operatorName != null and query.operatorName != ''">
+            AND t.operator_name LIKE CONCAT('%', #{query.operatorName}, '%')
+        </if>
+        <if test="query.startTime != null">
+            AND t.create_time >= #{query.startTime}
+        </if>
+        <if test="query.endTime != null">
+            AND t.create_time <![CDATA[<=]]> #{query.endTime}
+        </if>
+        ORDER BY
+        <choose>
+            <when test="query.orderBy == 'transfer_no'">t.transfer_no</when>
+            <when test="query.orderBy == 'create_time'">t.create_time</when>
+            <when test="query.orderBy == 'transfer_status'">t.transfer_status</when>
+            <otherwise>t.create_time</otherwise>
+        </choose>
+        <choose>
+            <when test="query.orderType == 'asc'">ASC</when>
+            <otherwise>DESC</otherwise>
+        </choose>
+    </select>
+
+    <!-- 根据调配单号查询 -->
+    <select id="selectByTransferNo" resultMap="WarehouseTransferResultMap">
+        SELECT *
+        FROM warehouse_transfer
+        WHERE transfer_no = #{transferNo}
+        AND is_deleted = 0
+    </select>
+
+    <!-- 查询待执行的调配记录 -->
+    <select id="selectPendingTransfers" resultMap="WarehouseTransferResultMap">
+        SELECT *
+        FROM warehouse_transfer
+        WHERE is_deleted = 0
+        AND transfer_status = 1
+        ORDER BY create_time ASC
+    </select>
+
+    <!-- 更新调配状态 -->
+    <update id="updateTransferStatus">
+        UPDATE warehouse_transfer
+        SET transfer_status = #{newStatus},
+            update_time = NOW()
+        WHERE id = #{id}
+        AND transfer_status = #{oldStatus}
+        AND is_deleted = 0
+    </update>
+
+    <!-- 查询药品的调配历史 -->
+    <select id="selectDrugTransferHistory" resultMap="WarehouseTransferVOResultMap">
+        SELECT
+            t.*,
+            d.name as drug_name,
+            d.drug_code as drug_code,
+            sw.warehouse_name as source_warehouse_name,
+            tw.warehouse_name as target_warehouse_name,
+            b.batch_number as batch_number,
+            CASE t.transfer_status
+                WHEN 1 THEN '待执行'
+                WHEN 2 THEN '执行中'
+                WHEN 3 THEN '已完成'
+                WHEN 4 THEN '已取消'
+                ELSE '未知'
+            END as status_desc
+        FROM warehouse_transfer t
+        LEFT JOIN drug d ON t.drug_id = d.id AND d.is_deleted = 0
+        LEFT JOIN warehouse sw ON t.source_warehouse_id = sw.id AND sw.is_deleted = 0
+        LEFT JOIN warehouse tw ON t.target_warehouse_id = tw.id AND tw.is_deleted = 0
+        LEFT JOIN drug_batch b ON t.batch_id = b.id AND b.is_deleted = 0
+        WHERE t.is_deleted = 0
+        AND t.drug_id = #{drugId}
+        AND t.transfer_status = 3 -- 只查询已完成的
+        ORDER BY t.create_time DESC
+        LIMIT #{limit}
+    </select>
+
+    <!-- 查询仓库的调配统计 -->
+    <select id="selectWarehouseTransferStatistics" resultMap="WarehouseTransferVOResultMap">
+        SELECT
+            t.*,
+            d.name as drug_name,
+            d.drug_code as drug_code,
+            sw.warehouse_name as source_warehouse_name,
+            tw.warehouse_name as target_warehouse_name,
+            b.batch_number as batch_number,
+            CASE t.transfer_status
+                WHEN 1 THEN '待执行'
+                WHEN 2 THEN '执行中'
+                WHEN 3 THEN '已完成'
+                WHEN 4 THEN '已取消'
+                ELSE '未知'
+            END as status_desc
+        FROM warehouse_transfer t
+        LEFT JOIN drug d ON t.drug_id = d.id AND d.is_deleted = 0
+        LEFT JOIN warehouse sw ON t.source_warehouse_id = sw.id AND sw.is_deleted = 0
+        LEFT JOIN warehouse tw ON t.target_warehouse_id = tw.id AND tw.is_deleted = 0
+        LEFT JOIN drug_batch b ON t.batch_id = b.id AND b.is_deleted = 0
+        WHERE t.is_deleted = 0
+        AND (t.source_warehouse_id = #{warehouseId} OR t.target_warehouse_id = #{warehouseId})
+        AND t.create_time >= DATE_SUB(NOW(), INTERVAL #{days} DAY)
+        ORDER BY t.create_time DESC
+    </select>
+
+    <!-- 生成唯一的调配单号 -->
+    <select id="generateTransferNo" resultType="java.lang.String">
+        SELECT CONCAT('TF', DATE_FORMAT(NOW(), '%Y%m%d'),
+               LPAD(COALESCE(MAX(SUBSTRING(transfer_no, 11)), 0) + 1, 4, '0'))
+        FROM warehouse_transfer
+        WHERE transfer_no LIKE CONCAT('TF', DATE_FORMAT(NOW(), '%Y%m%d'), '%')
+    </select>
+
+</mapper>

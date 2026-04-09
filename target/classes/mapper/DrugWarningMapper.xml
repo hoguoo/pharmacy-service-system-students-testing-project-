@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.DrugWarningMapper">
+
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.DrugWarning">
+        <id property="id" column="id" jdbcType="BIGINT"/>
+        <result property="drugId" column="drug_id" jdbcType="BIGINT"/>
+        <result property="warningType" column="warning_type" jdbcType="TINYINT"/>
+        <result property="warningMsg" column="warning_msg" jdbcType="VARCHAR"/>
+        <result property="warningTime" column="warning_time" jdbcType="TIMESTAMP"/>
+        <result property="isProcessed" column="is_processed" jdbcType="TINYINT"/>
+        <result property="isDeleted" column="is_deleted" jdbcType="TINYINT"/>
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id, drug_id, warning_type, warning_msg, warning_time, is_processed, is_deleted
+    </sql>
+    <!-- 按预警类型分组统计 -->
+    <select id="selectWarningTypeStatistics" resultType="java.util.HashMap">
+        SELECT
+        warning_type as warningType,
+        COUNT(*) as count,
+        CASE warning_type
+        WHEN 1 THEN '低于安全库存'
+        WHEN 2 THEN '高于最大库存'
+        WHEN 3 THEN '缺货'
+        WHEN 4 THEN '接近安全库存'
+        WHEN 5 THEN '低于最小库存'
+        WHEN 6 THEN '批次已过期'
+        WHEN 7 THEN '批次即将过期(30天内)'
+        WHEN 8 THEN '批次长期即将过期(90天内)'
+        WHEN 9 THEN '库存不一致预警'      <!-- 新增 -->
+        WHEN 10 THEN '库存已同步'
+        ELSE '未知'
+        END as typeName
+        FROM drug_warning
+        WHERE is_deleted = 0
+        <if test="drugId != null">
+            AND drug_id = #{drugId}
+        </if>
+        <if test="onlyUnprocessed != null and onlyUnprocessed">
+            AND is_processed = 0
+        </if>
+        GROUP BY warning_type
+        ORDER BY warning_type
+    </select>
+
+    <!-- 按处理状态统计 -->
+    <select id="selectProcessStatusStatistics" resultType="java.util.HashMap">
+        SELECT
+        is_processed as isProcessed,
+        COUNT(*) as count,
+        CASE is_processed
+        WHEN 0 THEN '未处理'
+        WHEN 1 THEN '已处理'
+        ELSE '未知'
+        END as statusName
+        FROM drug_warning
+        WHERE is_deleted = 0
+        <if test="drugId != null">
+            AND drug_id = #{drugId}
+        </if>
+        <if test="warningType != null">
+            AND warning_type = #{warningType}
+        </if>
+        GROUP BY is_processed
+        ORDER BY is_processed
+    </select>
+
+    <!-- 近期预警趋势统计 -->
+    <select id="selectRecentTrendStatistics" resultType="java.util.HashMap">
+        SELECT
+        DATE(warning_time) as warningDate,
+        COUNT(*) as count
+        FROM drug_warning
+        WHERE is_deleted = 0
+        AND warning_time >= DATE_SUB(NOW(), INTERVAL #{days} DAY)
+        <if test="drugId != null">
+            AND drug_id = #{drugId}
+        </if>
+        GROUP BY DATE(warning_time)
+        ORDER BY warningDate DESC
+    </select>
+
+    <!-- 统计未处理预警数量 -->
+    <select id="countUnprocessedWarnings" resultType="java.lang.Long">
+        SELECT COUNT(*)
+        FROM drug_warning
+        WHERE is_deleted = 0
+        AND is_processed = 0
+        <if test="drugId != null">
+            AND drug_id = #{drugId}
+        </if>
+    </select>
+    <select id="countByType" resultType="com.pharmacy.system.entity.vo.WarningTypeCountVO">
+        SELECT
+        warning_type as warningType,
+        COUNT(*) as count
+        FROM drug_warning
+        WHERE is_deleted = 0
+        <if test="onlyUnprocessed">
+            AND is_processed = 0
+        </if>
+        GROUP BY warning_type
+    </select>
+</mapper>

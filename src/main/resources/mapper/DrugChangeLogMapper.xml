@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.pharmacy.system.mapper.DrugChangeLogMapper">
+
+    <resultMap id="BaseResultMap" type="com.pharmacy.system.entity.DrugChangeLog">
+            <id property="id" column="id" />
+            <result property="drugId" column="drug_id" />
+            <result property="drugCode" column="drug_code" />
+            <result property="drugName" column="drug_name" />
+            <result property="changeType" column="change_type" />
+            <result property="beforeChange" column="before_change" />
+            <result property="afterChange" column="after_change" />
+            <result property="operatorId" column="operator_id" />
+            <result property="operatorName" column="operator_name" />
+
+            <result property="operationTime" column="operation_time" />
+            <result property="remark" column="remark" />
+
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id,drug_id,drug_code,drug_name,change_type,before_change,
+        after_change,operator_id,operator_name,
+        operation_time,remark
+    </sql>
+
+    <select id="selectByPrimaryKey" parameterType="java.lang.Long" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List" />
+        from drug_change_log
+        where  id = #{id} 
+    </select>
+
+    <delete id="deleteByPrimaryKey" parameterType="java.lang.Long">
+        delete from drug_change_log
+        where  id = #{id} 
+    </delete>
+    <insert id="insert" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.DrugChangeLog" useGeneratedKeys="true">
+        insert into drug_change_log
+        ( id,drug_id,drug_code,drug_name,change_type,before_change,
+        after_change,operator_id,operator_name,
+        operation_time,remark)
+        values (#{id},#{drugId},#{drugCode},#{drugName},#{changeType},#{beforeChange},
+        #{afterChange},#{operatorId},#{operatorName},
+        #{operationTime},#{remark})
+    </insert>
+    <insert id="insertSelective" keyColumn="id" keyProperty="id" parameterType="com.pharmacy.system.entity.DrugChangeLog" useGeneratedKeys="true">
+        insert into drug_change_log
+        <trim prefix="(" suffix=")" suffixOverrides=",">
+                <if test="id != null">id,</if>
+                <if test="drugId != null">drug_id,</if>
+                <if test="drugCode != null">drug_code,</if>
+                <if test="drugName != null">drug_name,</if>
+                <if test="changeType != null">change_type,</if>
+                <if test="beforeChange != null">before_change,</if>
+                <if test="afterChange != null">after_change,</if>
+                <if test="operatorId != null">operator_id,</if>
+                <if test="operatorName != null">operator_name,</if>
+
+                <if test="operationTime != null">operation_time,</if>
+                <if test="remark != null">remark,</if>
+
+        </trim>
+        <trim prefix="values (" suffix=")" suffixOverrides=",">
+                <if test="id != null">#{id},</if>
+                <if test="drugId != null">#{drugId},</if>
+                <if test="drugCode != null">#{drugCode},</if>
+                <if test="drugName != null">#{drugName},</if>
+                <if test="changeType != null">#{changeType},</if>
+                <if test="beforeChange != null">#{beforeChange},</if>
+                <if test="afterChange != null">#{afterChange},</if>
+                <if test="operatorId != null">#{operatorId},</if>
+                <if test="operatorName != null">#{operatorName},</if>
+
+                <if test="operationTime != null">#{operationTime},</if>
+                <if test="remark != null">#{remark},</if>
+
+        </trim>
+    </insert>
+    <update id="updateByPrimaryKeySelective" parameterType="com.pharmacy.system.entity.DrugChangeLog">
+        update drug_change_log
+        <set>
+                <if test="drugId != null">
+                    drug_id = #{drugId},
+                </if>
+                <if test="drugCode != null">
+                    drug_code = #{drugCode},
+                </if>
+                <if test="drugName != null">
+                    drug_name = #{drugName},
+                </if>
+                <if test="changeType != null">
+                    change_type = #{changeType},
+                </if>
+                <if test="beforeChange != null">
+                    before_change = #{beforeChange},
+                </if>
+                <if test="afterChange != null">
+                    after_change = #{afterChange},
+                </if>
+                <if test="operatorId != null">
+                    operator_id = #{operatorId},
+                </if>
+                <if test="operatorName != null">
+                    operator_name = #{operatorName},
+                </if>
+
+
+                <if test="operationTime != null">
+                    operation_time = #{operationTime},
+                </if>
+                <if test="remark != null">
+                    remark = #{remark},
+                </if>
+
+        </set>
+        where   id = #{id} 
+    </update>
+    <update id="updateByPrimaryKey" parameterType="com.pharmacy.system.entity.DrugChangeLog">
+        update drug_change_log
+        set 
+            drug_id =  #{drugId},
+            drug_code =  #{drugCode},
+            drug_name =  #{drugName},
+            change_type =  #{changeType},
+            before_change =  #{beforeChange},
+            after_change =  #{afterChange},
+            operator_id =  #{operatorId},
+            operator_name =  #{operatorName},
+
+
+            operation_time =  #{operationTime},
+            remark =  #{remark},
+
+        where   id = #{id} 
+    </update>
+    <select id="pageQuery" resultType="com.pharmacy.system.entity.dto.DrugChangeLogDTO">
+        SELECT
+        dcl.id,
+        dcl.drug_id AS drugId,
+        dcl.drug_code AS drugCode,
+        dcl.drug_name AS drugName,
+        dcl.change_type AS changeType,
+        CASE dcl.change_type
+        WHEN 1 THEN '新增'
+        WHEN 2 THEN '删除'
+        WHEN 3 THEN '信息变更'
+        WHEN 4 THEN '逻辑删除'
+        WHEN 5 THEN '逻辑恢复'
+        ELSE '未知'
+        END AS changeTypeName,
+        dcl.operator_name AS operatorName,
+        dcl.operation_time AS operationTime,
+        dcl.remark
+        FROM drug_change_log dcl
+
+        <if test="drugName != null and drugName != ''">
+            AND dcl.drug_name LIKE CONCAT('%', #{drugName}, '%')
+        </if>
+        <if test="changeType != null">
+            AND dcl.change_type = #{changeType}
+        </if>
+        <if test="startTime != null">
+            AND dcl.operation_time >= #{startTime}
+        </if>
+        <if test="endTime != null">
+            AND dcl.operation_time &lt;= #{endTime}
+        </if>
+        ORDER BY dcl.operation_time DESC
+    </select>
+</mapper>
