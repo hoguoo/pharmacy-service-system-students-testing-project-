@@ -1,9 +1,6 @@
 package com.pharmacy.system.entity;
 
-import com.baomidou.mybatisplus.annotation.IdType;
-import com.baomidou.mybatisplus.annotation.TableField;
-import com.baomidou.mybatisplus.annotation.TableId;
-import com.baomidou.mybatisplus.annotation.TableName;
+import com.baomidou.mybatisplus.annotation.*;
 
 import java.io.Serial;
 import java.io.Serializable;
@@ -92,4 +89,6 @@ public class SysUser implements Serializable {
      */
     @TableField("department")
     private String department;
+    @Version
+    private Integer version;
 }

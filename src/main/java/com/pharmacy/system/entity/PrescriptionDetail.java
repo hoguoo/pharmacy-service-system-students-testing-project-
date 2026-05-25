@@ -95,7 +95,10 @@ public class PrescriptionDetail implements Serializable  {
      */
     @TableField(fill = FieldFill.INSERT)
     private LocalDateTime createdTime;
-
+    /**
+     * 退货数量
+     */
+    private BigDecimal returnedQuantity;
     @Override
     public boolean equals(Object that) {
         if (this == that) {

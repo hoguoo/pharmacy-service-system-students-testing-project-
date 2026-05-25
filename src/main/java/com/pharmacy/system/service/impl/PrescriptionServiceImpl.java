@@ -4,21 +4,27 @@ package com.pharmacy.system.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.baomidou.mybatisplus.core.toolkit.CollectionUtils;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.pharmacy.system.common.enums.PrescriptionStatus;
 import com.pharmacy.system.common.BusinessException;
+import com.pharmacy.system.common.utils.RetryHelper;
 import com.pharmacy.system.entity.*;
 import com.pharmacy.system.entity.dto.CreatePrescriptionDTO;
 import com.pharmacy.system.entity.dto.CreatePrescriptionDetailDTO;
 import com.pharmacy.system.entity.dto.DrugBatchDTO;
+import com.pharmacy.system.entity.dto.PrescriptionReturnDTO;
 import com.pharmacy.system.entity.vo.DailyPrescriptionCountVO;
 import com.pharmacy.system.exception.PrescriptionException;
+import com.pharmacy.system.mapper.DrugBatchMapper;
+import com.pharmacy.system.mapper.InventoryMovementMapper;
 import com.pharmacy.system.mapper.PrescriptionMapper;
 import com.pharmacy.system.service.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,6 +35,7 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -41,16 +48,217 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
     private final PrescriptionDetailService prescriptionDetailService;
     private final DrugService drugService;
     private final SysUserService sysUserService;
-    private final  DrugBatchService drugBatchService;
-    private final  PrescriptionMapper prescriptionMapper;
+    private final DrugBatchService drugBatchService;
+    private final PrescriptionMapper prescriptionMapper;
     private final DrugWarningService drugWarningService;
     private final PatientService patientService;
+    private final InventoryMovementMapper inventoryMovementMapper;
+    private final DrugBatchMapper drugBatchMapper;
     @Autowired
     private RestTemplate restTemplate;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    public void processReturn(PrescriptionReturnDTO dto, Long operatorId, String operatorName) {
+        log.info("开始退药处理，处方ID: {}, 操作人: {}", dto.getPrescriptionId(), operatorName);
+
+        // 1. 获取处方并校验状态
+        Prescription prescription = getById(dto.getPrescriptionId());
+        if (prescription == null) {
+            throw new BusinessException("处方不存在");
+        }
+        Integer status = prescription.getStatus();
+        if (!Objects.equals(status, PrescriptionStatus.DISPENSED.getCode())
+                && !Objects.equals(status, PrescriptionStatus.PARTIAL_RETURN.getCode())) {
+            throw new BusinessException("当前处方状态不支持退药");
+        }
+
+        // ========== 新增：7天内退药限制 ==========
+        LocalDateTime dispenseTime = prescription.getDispenseTime();
+        if (dispenseTime == null) {
+            throw new BusinessException("未找到发药时间，无法退药");
+        }
+        long daysSinceDispense = ChronoUnit.DAYS.between(dispenseTime.toLocalDate(), LocalDate.now());
+        if (daysSinceDispense > 7) {
+            throw new BusinessException("发药已超过7天，不能退药");
+        }
+        // ======================================
+
+        String prescriptionNo = prescription.getPrescriptionNo();
+
+        // 2. 查询该处方的所有发药记录（按时间升序，保证 FIFO 逆向顺序）
+        List<InventoryMovement> outMovements = inventoryMovementMapper.selectList(
+                new LambdaQueryWrapper<InventoryMovement>()
+                        .eq(InventoryMovement::getPrescriptionNo, prescriptionNo)
+                        .eq(InventoryMovement::getMovementType, "OUT")
+                        .eq(InventoryMovement::getReason, "处方发药")
+                        .orderByAsc(InventoryMovement::getMovementDate)
+        );
+        if (CollectionUtils.isEmpty(outMovements)) {
+            throw new BusinessException("未找到该处方的发药记录，无法退药");
+        }
+
+        // 3. 按批次聚合发药数量
+        Map<Long, Integer> batchOutQtyMap = outMovements.stream()
+                .collect(Collectors.groupingBy(InventoryMovement::getBatchId,
+                        Collectors.summingInt(InventoryMovement::getQty)));
+
+        // 4. 获取所有处方明细，构建 ID -> Detail 映射
+        List<PrescriptionDetail> details = prescriptionDetailService.getDetailsByPrescriptionId(dto.getPrescriptionId());
+        Map<Long, PrescriptionDetail> detailMap = details.stream()
+                .collect(Collectors.toMap(PrescriptionDetail::getId, d -> d));
+
+        // 5. 构建药品ID到批次出库量的映射（用于按药品快速查找批次）
+        Map<Long, Map<Long, Integer>> drugBatchOutMap = new HashMap<>(); // drugId -> (batchId -> outQty)
+        for (Map.Entry<Long, Integer> entry : batchOutQtyMap.entrySet()) {
+            Long batchId = entry.getKey();
+            Integer outQty = entry.getValue();
+            DrugBatch batch = drugBatchMapper.selectById(batchId);
+            if (batch == null) continue;
+            Long drugId = batch.getDrugId();
+            drugBatchOutMap.computeIfAbsent(drugId, k -> new HashMap<>()).put(batchId, outQty);
+        }
+
+        // 6. 校验退货数量合法性，并记录每个明细的剩余退货需求
+        Map<Long, Integer> remainingReturnMap = new HashMap<>(); // detailId -> 还需退货数量
+        for (PrescriptionReturnDTO.ReturnItem item : dto.getItems()) {
+            Long detailId = item.getPrescriptionDetailId();
+            PrescriptionDetail detail = detailMap.get(detailId);
+            if (detail == null) {
+                throw new BusinessException("处方明细不存在: " + detailId);
+            }
+            BigDecimal alreadyReturned = detail.getReturnedQuantity() != null ?
+                    detail.getReturnedQuantity() : BigDecimal.ZERO;
+            BigDecimal canReturn = detail.getQuantity().subtract(alreadyReturned);
+            BigDecimal returnQty = item.getReturnQuantity();
+            if (returnQty.compareTo(canReturn) > 0) {
+                throw new BusinessException(String.format("药品[%s]退货数量(%s)超过可退数量(%s)",
+                        detail.getDrugName(), returnQty, canReturn));
+            }
+            if (returnQty.compareTo(BigDecimal.ZERO) > 0) {
+                remainingReturnMap.put(detailId, returnQty.intValue());
+            }
+        }
+
+        // 7. 逐明细处理退货分配
+        for (Map.Entry<Long, Integer> entry : remainingReturnMap.entrySet()) {
+            Long detailId = entry.getKey();
+            int needReturn = entry.getValue();
+            PrescriptionDetail detail = detailMap.get(detailId);
+            Long drugId = detail.getDrugId();
+
+            // 获取该药品的所有发药批次及出库量
+            Map<Long, Integer> batchOutMap = drugBatchOutMap.get(drugId);
+            if (CollectionUtils.isEmpty(batchOutMap)) {
+                throw new BusinessException("未找到药品[" + detail.getDrugName() + "]的发药批次记录");
+            }
+
+            // 计算该药品总发药量
+            int totalOutQty = batchOutMap.values().stream().mapToInt(Integer::intValue).sum();
+            if (totalOutQty <= 0) {
+                throw new BusinessException("药品[" + detail.getDrugName() + "]发药总量为0");
+            }
+
+            // 按比例分配退货量到各批次
+            int allocatedTotal = 0;
+            for (Map.Entry<Long, Integer> batchEntry : batchOutMap.entrySet()) {
+                Long batchId = batchEntry.getKey();
+                int outQty = batchEntry.getValue();
+
+                // 计算本批次应分配量 = 总退货量 × (批次出库量 / 总出库量)
+                int allocQty = (int) Math.round((double) needReturn * outQty / totalOutQty);
+                if (allocQty <= 0) continue;
+
+                // 避免因四舍五入导致分配总量略超
+                if (allocatedTotal + allocQty > needReturn) {
+                    allocQty = needReturn - allocatedTotal;
+                }
+                if (allocQty <= 0) break;
+
+                // 执行批次入库
+                boolean success = drugBatchService.updateBatchStock(
+                        batchId,
+                        allocQty,               // 正数增加库存
+                        prescriptionNo,
+                        null,
+                        "处方退药"
+                );
+                if (!success) {
+                    throw new BusinessException("批次库存恢复失败，批次ID: " + batchId);
+                }
+
+                allocatedTotal += allocQty;
+                log.info("退药入库：批次ID={}, 数量={}, 处方号={}, 明细ID={}",
+                        batchId, allocQty, prescriptionNo, detailId);
+
+                if (allocatedTotal >= needReturn) break;
+            }
+
+            // 若因取整导致略有不足，将剩余量补到第一个批次
+            if (allocatedTotal < needReturn) {
+                int remain = needReturn - allocatedTotal;
+                Long firstBatchId = batchOutMap.keySet().iterator().next();
+                boolean success = drugBatchService.updateBatchStock(
+                        firstBatchId, remain, prescriptionNo, null, "处方退药");
+                if (!success) {
+                    throw new BusinessException("批次库存恢复失败，批次ID: " + firstBatchId);
+                }
+                log.info("退药入库(补差)：批次ID={}, 数量={}, 处方号={}, 明细ID={}",
+                        firstBatchId, remain, prescriptionNo, detailId);
+            }
+
+            // 更新明细的已退货数量（原子操作）
+            LambdaUpdateWrapper<PrescriptionDetail> updateWrapper = new LambdaUpdateWrapper<>();
+            updateWrapper.eq(PrescriptionDetail::getId, detailId)
+                    .setSql("returned_quantity = returned_quantity + " + needReturn);
+            boolean updated = prescriptionDetailService.update(updateWrapper);
+            if (!updated) {
+                throw new BusinessException("更新处方明细已退货数量失败");
+            }
+        }
+
+        // 8. 重新加载所有明细，判断处方最终状态
+        List<PrescriptionDetail> latestDetails = prescriptionDetailService.getDetailsByPrescriptionId(dto.getPrescriptionId());
+        boolean allReturned = latestDetails.stream().allMatch(d ->
+                d.getReturnedQuantity() != null && d.getReturnedQuantity().compareTo(d.getQuantity()) == 0);
+
+        // ========== 乐观锁重试更新处方状态 ==========
+        int maxRetries = 3;
+        for (int attempt = 0; attempt < maxRetries; attempt++) {
+            Prescription latest = getById(dto.getPrescriptionId());
+            if (latest == null) {
+                throw new BusinessException("处方不存在");
+            }
+            latest.setStatus(allReturned ? PrescriptionStatus.FULL_RETURN.getCode()
+                    : PrescriptionStatus.PARTIAL_RETURN.getCode());
+            String remarkAddition = "退药原因: " + dto.getReturnReason();
+            latest.setRemark((latest.getRemark() == null ? "" : latest.getRemark() + "; ") + remarkAddition);
+
+            try {
+                if (updateById(latest)) {
+                    break;
+                }
+            } catch (OptimisticLockingFailureException e) {
+                if (attempt == maxRetries - 1) {
+                    throw new BusinessException("处方状态已被他人修改，请刷新后重试");
+                }
+                continue;
+            }
+            if (attempt == maxRetries - 1) {
+                throw new BusinessException("处方状态已被他人修改，请刷新后重试");
+            }
+        }
+        // ===========================================
+
+        log.info("退药处理完成，处方ID: {}, 最终状态: {}",
+                dto.getPrescriptionId(), allReturned ? "全部退货" : "部分退货");
+    }
+
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
     public Prescription createPrescription(CreatePrescriptionDTO dto) {
+        // 保持不变（原有代码）
         log.info("开始创建处方，患者: {}, 医生ID: {}", dto.getPatientName(), dto.getDoctorId());
 
         try {
@@ -205,6 +413,7 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
                                               String prescriptionNo, String patientName,
                                               Integer status, Long doctorId,
                                               LocalDate startDate, LocalDate endDate) {
+        // 保持不变
         log.info("分页查询处方，条件 - prescriptionNo: {}, patientName: {}, status: {}, doctorId: {}",
                 prescriptionNo, patientName, status, doctorId);
 
@@ -257,6 +466,7 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
 
     @Override
     public Prescription getPrescriptionWithDetails(Long id) {
+        // 保持不变
         log.info("查询处方详情，ID: {}", id);
 
         try {
@@ -293,6 +503,7 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void submitReview(Long id) {
+        // 保持不变
         log.info("提交处方审核，处方ID: {}", id);
 
         try {
@@ -336,20 +547,33 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
             // 验证药师是否存在
             validatePharmacist(pharmacistId);
 
-            // 更新审核信息
-            prescription.setStatus(PrescriptionStatus.APPROVED.getCode());
-            prescription.setAuditPharmacistId(pharmacistId);
-            prescription.setAuditTime(LocalDateTime.now());
-
-            if (remark != null && !remark.trim().isEmpty()) {
-                String currentRemark = prescription.getRemark() != null ? prescription.getRemark() : "";
-                prescription.setRemark(currentRemark + " 审核通过备注: " + remark);
+            // ========== 乐观锁重试 ==========
+            try {
+                RetryHelper.retryOnOptimisticLock(() -> {
+                    Prescription latest = getById(id);
+                    if (latest == null) {
+                        throw new BusinessException("处方不存在");
+                    }
+                    if (!Objects.equals(latest.getStatus(), PrescriptionStatus.PENDING_REVIEW.getCode())) {
+                        throw PrescriptionException.statusNotAllowed();
+                    }
+                    latest.setStatus(PrescriptionStatus.APPROVED.getCode());
+                    latest.setAuditPharmacistId(pharmacistId);
+                    latest.setAuditTime(LocalDateTime.now());
+                    if (remark != null && !remark.trim().isEmpty()) {
+                        String currentRemark = latest.getRemark() != null ? latest.getRemark() : "";
+                        latest.setRemark(currentRemark + " 审核通过备注: " + remark);
+                    }
+                    boolean success = updateById(latest);
+                    if (!success) {
+                        throw new OptimisticLockingFailureException("审核通过更新失败");
+                    }
+                    return true;
+                }, 3);
+            } catch (OptimisticLockingFailureException e) {
+                throw new BusinessException("处方状态已被他人修改，请刷新后重试");
             }
-
-            boolean updateSuccess = updateById(prescription);
-            if (!updateSuccess) {
-                throw PrescriptionException.updateFailed("审核通过更新失败");
-            }
+            // ==============================
 
             log.info("处方审核通过成功，处方号: {}", prescription.getPrescriptionNo());
         } catch (BusinessException e) {
@@ -381,16 +605,30 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
             // 验证药师是否存在
             validatePharmacist(pharmacistId);
 
-            // 更新审核信息
-            prescription.setStatus(PrescriptionStatus.REJECTED.getCode());
-            prescription.setAuditPharmacistId(pharmacistId);
-            prescription.setAuditTime(LocalDateTime.now());
-            prescription.setRemark("审核驳回原因: " + reason);
-
-            boolean updateSuccess = updateById(prescription);
-            if (!updateSuccess) {
-                throw PrescriptionException.updateFailed("审核驳回更新失败");
+            // ========== 乐观锁重试 ==========
+            try {
+                RetryHelper.retryOnOptimisticLock(() -> {
+                    Prescription latest = getById(id);
+                    if (latest == null) {
+                        throw new BusinessException("处方不存在");
+                    }
+                    if (!Objects.equals(latest.getStatus(), PrescriptionStatus.PENDING_REVIEW.getCode())) {
+                        throw PrescriptionException.statusNotAllowed();
+                    }
+                    latest.setStatus(PrescriptionStatus.REJECTED.getCode());
+                    latest.setAuditPharmacistId(pharmacistId);
+                    latest.setAuditTime(LocalDateTime.now());
+                    latest.setRemark("审核驳回原因: " + reason);
+                    boolean success = updateById(latest);
+                    if (!success) {
+                        throw new OptimisticLockingFailureException("审核驳回更新失败");
+                    }
+                    return true;
+                }, 3);
+            } catch (OptimisticLockingFailureException e) {
+                throw new BusinessException("处方状态已被他人修改，请刷新后重试");
             }
+            // ==============================
 
             log.info("处方审核驳回成功，处方号: {}", prescription.getPrescriptionNo());
         } catch (BusinessException e) {
@@ -469,11 +707,13 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
                         deductQuantity = BigDecimal.valueOf(batch.getStockQuantity()); // 用完这个批次
                     }
 
-                    // 调用批次出库
-                    boolean batchOutSuccess = drugBatchService.batchOutStock(
+                    // 调用底层更新库存方法，明确指定原因为"处方发药"
+                    boolean batchOutSuccess = drugBatchService.updateBatchStock(
                             batch.getId(),
-                            deductQuantity.intValue(),
-                            prescription.getPrescriptionNo()
+                            -deductQuantity.intValue(),
+                            prescription.getPrescriptionNo(),
+                            null,               // transferNo 为空
+                            "处方发药"           // reason
                     );
 
                     if (!batchOutSuccess) {
@@ -495,15 +735,32 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
                 log.info("药品{}扣减完成，总扣减量: {}", drug.getName(), requiredQuantity);
             }
 
-            // 更新发药信息
-            prescription.setStatus(PrescriptionStatus.DISPENSED.getCode());
-            prescription.setDispensePharmacistId(pharmacistId);
-            prescription.setDispenseTime(LocalDateTime.now());
+            // ========== 乐观锁重试更新发药状态 ==========
+            int maxRetries = 3;
+            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                Prescription latest = getById(id);
+                if (latest == null) {
+                    throw PrescriptionException.notFound(id);
+                }
+                latest.setStatus(PrescriptionStatus.DISPENSED.getCode());
+                latest.setDispensePharmacistId(pharmacistId);
+                latest.setDispenseTime(LocalDateTime.now());
 
-            boolean updatePrescription = updateById(prescription);
-            if (!updatePrescription) {
-                throw PrescriptionException.updateFailed("更新发药信息失败");
+                try {
+                    if (updateById(latest)) {
+                        break;
+                    }
+                } catch (OptimisticLockingFailureException e) {
+                    if (attempt == maxRetries - 1) {
+                        throw new BusinessException("处方信息已被他人修改，请刷新后重试");
+                    }
+                    continue;
+                }
+                if (attempt == maxRetries - 1) {
+                    throw PrescriptionException.updateFailed("更新发药信息失败");
+                }
             }
+            // ===========================================
 
             log.info("发药成功，处方号: {}", prescription.getPrescriptionNo());
         } catch (BusinessException e) {
@@ -568,14 +825,31 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
                 throw new BusinessException(400, "作废原因不能为空");
             }
 
-            prescription.setStatus(PrescriptionStatus.CANCELED.getCode());
-            String currentRemark = prescription.getRemark() != null ? prescription.getRemark() : "";
-            prescription.setRemark("处方作废原因: " + reason + "，原备注: " + currentRemark);
-
-            boolean updateSuccess = updateById(prescription);
-            if (!updateSuccess) {
-                throw PrescriptionException.updateFailed("作废处方失败");
+            // ========== 乐观锁重试 ==========
+            try {
+                RetryHelper.retryOnOptimisticLock(() -> {
+                    Prescription latest = getById(id);
+                    if (latest == null) {
+                        throw new BusinessException("处方不存在");
+                    }
+                    Integer currentStatus = latest.getStatus();
+                    if (!Objects.equals(currentStatus, PrescriptionStatus.PENDING_REVIEW.getCode()) &&
+                            !Objects.equals(currentStatus, PrescriptionStatus.APPROVED.getCode())) {
+                        throw PrescriptionException.statusNotAllowed();
+                    }
+                    latest.setStatus(PrescriptionStatus.CANCELED.getCode());
+                    String currentRemark = latest.getRemark() != null ? latest.getRemark() : "";
+                    latest.setRemark("处方作废原因: " + reason + "，原备注: " + currentRemark);
+                    boolean success = updateById(latest);
+                    if (!success) {
+                        throw new OptimisticLockingFailureException("作废处方失败");
+                    }
+                    return true;
+                }, 3);
+            } catch (OptimisticLockingFailureException e) {
+                throw new BusinessException("处方信息已被他人修改，请刷新后重试");
             }
+            // ==============================
 
             log.info("处方作废成功，处方号: {}", prescription.getPrescriptionNo());
         } catch (BusinessException e) {
@@ -756,11 +1030,22 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
             List<PrescriptionDetail> details = getDetailsByPrescriptionId(prescriptionId);
             BigDecimal totalAmount = calculateTotalAmount(details);
 
-            LambdaUpdateWrapper<Prescription> wrapper = new LambdaUpdateWrapper<>();
-            wrapper.eq(Prescription::getId, prescriptionId)
-                    .set(Prescription::getTotalAmount, totalAmount);
-
-            update(wrapper);
+            try {
+                RetryHelper.retryOnOptimisticLock(() -> {
+                    Prescription latest = getById(prescriptionId);
+                    if (latest == null) {
+                        throw PrescriptionException.notFound(prescriptionId);
+                    }
+                    latest.setTotalAmount(totalAmount);
+                    boolean success = updateById(latest);
+                    if (!success) {
+                        throw new OptimisticLockingFailureException("更新总金额失败");
+                    }
+                    return true;
+                }, 3);
+            } catch (OptimisticLockingFailureException e) {
+                throw new BusinessException("处方信息已被他人修改，请刷新后重试");
+            }
             log.info("处方总金额更新为: {}", totalAmount);
         } catch (Exception e) {
             log.error("更新处方总金额失败", e);
@@ -924,12 +1209,34 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
                 throw PrescriptionException.invalidStatus();
             }
 
-            LambdaUpdateWrapper<Prescription> wrapper = new LambdaUpdateWrapper<>();
-            wrapper.in(Prescription::getId, ids)
-                    .set(Prescription::getStatus, status)
-                    .set(Prescription::getUpdatedTime, LocalDateTime.now());
-
-            update(wrapper);
+            for (Long id : ids) {
+                int maxRetries = 3;
+                boolean updated = false;
+                for (int attempt = 0; attempt < maxRetries; attempt++) {
+                    Prescription latest = getById(id);
+                    if (latest == null) break;
+                    latest.setStatus(status);
+                    latest.setUpdatedTime(LocalDateTime.now());
+                    try {
+                        if (updateById(latest)) {
+                            updated = true;
+                            break;
+                        }
+                    } catch (OptimisticLockingFailureException e) {
+                        if (attempt == maxRetries - 1) {
+                            log.warn("批量更新处方状态冲突，处方ID: {}，重试耗尽，已跳过", id);
+                        }
+                        continue;
+                    }
+                    // 非乐观锁失败（影响行数为0但未抛异常，极少数情况）
+                    if (attempt == maxRetries - 1) {
+                        log.warn("批量更新处方状态失败，处方ID: {}，已跳过", id);
+                    }
+                }
+                if (!updated) {
+                    log.warn("处方ID: {} 状态更新未成功，已跳过", id);
+                }
+            }
             log.info("批量更新完成，共更新 {} 条记录", ids.size());
         } catch (BusinessException e) {
             throw e;
@@ -1148,4 +1455,5 @@ public class PrescriptionServiceImpl extends ServiceImpl<PrescriptionMapper, Pre
                 .reduce(BigDecimal.ZERO, BigDecimal::add)
                 .setScale(2, RoundingMode.HALF_UP);
     }
+
 }

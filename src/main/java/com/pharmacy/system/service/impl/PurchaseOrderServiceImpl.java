@@ -6,21 +6,17 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.pharmacy.system.common.BusinessException;
+import com.pharmacy.system.common.utils.RetryHelper;
 import com.pharmacy.system.common.utils.SecurityUtil;
-import com.pharmacy.system.entity.Drug;
+import com.pharmacy.system.entity.*;
 import com.pharmacy.system.entity.request.BatchCreateRequest;
 import com.pharmacy.system.entity.vo.DailyPurchaseOrderCountVO;
-import com.pharmacy.system.mapper.PrescriptionDetailMapper;
-import com.pharmacy.system.mapper.WarehouseDrugStockMapper;
+import com.pharmacy.system.mapper.*;
 import com.pharmacy.system.service.*;
-import com.pharmacy.system.entity.DrugBatch;
 import com.pharmacy.system.entity.dto.*;
-import com.pharmacy.system.entity.PurchaseOrder;
-import com.pharmacy.system.entity.PurchaseOrderDetail;
 import com.pharmacy.system.common.enums.PurchaseOrderStatus;
-import com.pharmacy.system.mapper.PurchaseOrderDetailMapper;
-import com.pharmacy.system.mapper.PurchaseOrderMapper;
-import com.pharmacy.system.entity.WarehouseDrugStock;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
@@ -29,12 +25,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
-
+import org.springframework.dao.OptimisticLockingFailureException;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -47,6 +45,8 @@ public class PurchaseOrderServiceImpl extends ServiceImpl<PurchaseOrderMapper, P
     private final DrugBatchService drugBatchService;
     private final WarehouseService warehouseService;
     private final PurchaseOrderMapper purchaseOrderMapper;
+    private final WarehouseMapper warehouseMapper;
+    private final  DrugMapper drugMapper;
     @Autowired
     private PurchasePredictionClient predictionClient;
 
@@ -55,119 +55,168 @@ public class PurchaseOrderServiceImpl extends ServiceImpl<PurchaseOrderMapper, P
 
     @Autowired
     private PrescriptionDetailMapper prescriptionDetailMapper;
+
+
+    // 自定义线程池，用于并发调用预测服务
+    private ExecutorService predictionExecutor;
+
+    @PostConstruct
+    public void init() {
+        // 核心线程数可根据预测服务的承载能力调整，这里取 CPU 核数的两倍
+        int coreSize = Runtime.getRuntime().availableProcessors() * 2;
+        predictionExecutor = new ThreadPoolExecutor(
+                coreSize,
+                coreSize,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                new ThreadPoolExecutor.CallerRunsPolicy()
+        );
+    }
+
+    @PreDestroy
+    public void destroy() {
+        if (predictionExecutor != null) {
+            predictionExecutor.shutdown();
+        }
+    }
     // 生成订单号用的锁对象
     private final Object orderNoLock = new Object();
-/*
-采购建议生成逻辑需要改为：决策基于药品总库存（所有仓库库存之和），但生成建议时按仓库分开展示。具体做法：
-
-    先获取所有仓库药品库存记录（不限于低库存），按药品聚合计算总库存和总安全库存（各仓库安全库存之和）。
-
-    对每个药品，基于总库存和总安全库存（以及预测用量）判断是否需要采购，计算总建议量。
-
-    如果需要采购，则对该药品的每个仓库，如果该仓库库存低于其安全库存，生成一条采购建议，建议量 = 该仓库的安全库存 - 当前库存（即该仓库的缺货量），并附带 warehouseId。
- */
-@Override
-public List<PurchaseSuggestionDTO> generateSuggestions() {
-    // 1. 获取所有仓库药品库存记录（不限于低库存）
-    List<WarehouseDrugStock> allStocks = warehouseDrugStockMapper.selectList(new LambdaQueryWrapper<>());
-    if (allStocks.isEmpty()) {
-        return Collections.emptyList();
-    }
-
-    // 2. 按药品聚合总库存、总安全库存，并记录每个仓库的详细信息
-    Map<Long, DrugAggregate> drugMap = new HashMap<>();
-    Map<Long, List<WarehouseDrugStock>> drugWarehouseMap = new HashMap<>();
-
-    for (WarehouseDrugStock stock : allStocks) {
-        Long drugId = stock.getDrugId();
-        DrugAggregate agg = drugMap.computeIfAbsent(drugId, k -> new DrugAggregate());
-
-        // 从药品表获取完整信息
-        Drug drug = drugService.getById(drugId);
-        if (drug == null || drug.getIsDeleted() == 1) {
-            continue;
+    /**
+     * 采购建议生成逻辑：
+     * 决策基于药品总库存（所有仓库库存之和），但生成建议时按仓库分开展示。
+     * 具体做法：
+     *   1. 先获取所有仓库药品库存记录（不限于低库存），按药品聚合计算总库存和总安全库存（各仓库安全库存之和）。
+     *   2. 对每个药品，基于总库存和总安全库存（以及预测用量）判断是否需要采购，计算总建议量。
+     *   3. 如果需要采购，则对该药品的每个仓库，如果该仓库库存低于其安全库存，生成一条采购建议，
+     *      建议量 = 该仓库的安全库存 - 当前库存（即该仓库的缺货量），并附带 warehouseId。
+     */
+    @Override
+    public List<PurchaseSuggestionDTO> generateSuggestions() {
+        long t1 = System.currentTimeMillis();
+        // 1. 获取所有仓库药品库存
+        List<WarehouseDrugStock> allStocks = warehouseDrugStockMapper.selectList(new LambdaQueryWrapper<>());
+        if (allStocks.isEmpty()) {
+            return Collections.emptyList();
         }
+        log.info("查询库存耗时: {}ms", System.currentTimeMillis() - t1);
+        // 2. 提取所有药品ID和仓库ID，批量查询药品和仓库名称（解决N+1问题）
+        Set<Long> drugIds = allStocks.stream()
+                .map(WarehouseDrugStock::getDrugId)
+                .collect(Collectors.toSet());
+        Set<Long> warehouseIds = allStocks.stream()
+                .map(WarehouseDrugStock::getWarehouseId)
+                .collect(Collectors.toSet());
+        long t2 = System.currentTimeMillis();
+        // MyBatis-Plus 批量查询
+        List<Drug> drugs = drugMapper.selectBatchIds(drugIds);
+        log.info("查询药品耗时: {}ms", System.currentTimeMillis() - t2);
+        // 过滤已删除的药品
+        Map<Long, Drug> drugMap = drugs.stream()
+                .filter(d -> d.getIsDeleted() == 0)
+                .collect(Collectors.toMap(Drug::getId, Function.identity()));
 
-        // 聚合总库存
-        agg.addStock(stock.getStockQuantity());
-        // 聚合总安全库存（各仓库安全库存之和）
-        Integer safety = stock.getSafetyStock() != null ? stock.getSafetyStock() : 0;
-        agg.addSafetyStock(safety);
-        // 记录药品基本信息
-        agg.setDrugCode(drug.getDrugCode());
-        agg.setDrugName(drug.getName());
-        agg.setSpecification(drug.getSpecification());
-        agg.setUnit(drug.getUnit());
-        agg.setUnitPrice(drug.getUnitPrice());
+        List<Warehouse> warehouses = warehouseMapper.selectBatchIds(warehouseIds);
+        Map<Long, String> warehouseNameMap = warehouses.stream()
+                .collect(Collectors.toMap(Warehouse::getId, Warehouse::getWarehouseName));
 
-        // 记录每个仓库的库存和安全库存
-        drugWarehouseMap.computeIfAbsent(drugId, k -> new ArrayList<>()).add(stock);
-    }
+        // 3. 按药品聚合库存信息，同时保留每个仓库明细
+        Map<Long, DrugAggregate> drugAggMap = new HashMap<>();
+        Map<Long, List<WarehouseDrugStock>> drugWarehouseMap = new HashMap<>();
 
-    // 3. 对每个药品生成采购建议（先基于总库存决策，再按仓库拆分）
-    List<PurchaseSuggestionDTO> suggestions = new ArrayList<>();
-    int historyDays = 30;
-    int leadTime = 7;
+        for (WarehouseDrugStock stock : allStocks) {
+            Long drugId = stock.getDrugId();
+            Drug drug = drugMap.get(drugId);
+            if (drug == null) continue; // 药品不存在或已删除
 
-    for (Map.Entry<Long, DrugAggregate> entry : drugMap.entrySet()) {
-        Long drugId = entry.getKey();
-        DrugAggregate agg = entry.getValue();
-
-        // 计算总库存和总安全库存
-        int totalStock = agg.getTotalStock();
-        int totalSafetyStock = agg.getTotalSafetyStock();
-
-        // 获取历史用量并预测
-        List<DailyUsageDTO> rawUsage = prescriptionDetailMapper.getDailyUsage(drugId, historyDays);
-        List<Integer> fullUsage = fillMissingDays(rawUsage, historyDays);
-        double predictedUsage = 0.0;
-        try {
-            predictedUsage = predictionClient.predictUsage(drugId, fullUsage, leadTime);
-        } catch (Exception e) {
-            log.warn("预测服务调用失败，药品ID: {}, 错误: {}", drugId, e.getMessage());
-        }
-
-        // 总建议量 = max(总安全库存 - 总库存, 预测用量 - 总库存, 0)
-        int suggestedBySafety = Math.max(0, totalSafetyStock - totalStock);
-        int suggestedByPrediction = (int) Math.max(0, predictedUsage - totalStock);
-        int totalSuggested = Math.max(suggestedBySafety, suggestedByPrediction);
-
-        if (totalSuggested == 0) {
-            continue; // 总库存足够，无需采购
-        }
-
-        // 获取该药品各仓库的库存记录
-        List<WarehouseDrugStock> warehouseStocks = drugWarehouseMap.getOrDefault(drugId, Collections.emptyList());
-
-        // 对每个仓库生成建议（仅对缺货仓库）
-        for (WarehouseDrugStock stock : warehouseStocks) {
-            int currentStock = stock.getStockQuantity() != null ? stock.getStockQuantity() : 0;
-            int safetyStock = stock.getSafetyStock() != null ? stock.getSafetyStock() : 0;
-            if (currentStock >= safetyStock) {
-                continue; // 该仓库库存充足，不生成建议
+            DrugAggregate agg = drugAggMap.computeIfAbsent(drugId, k -> new DrugAggregate());
+            agg.addStock(stock.getStockQuantity());
+            int safety = stock.getSafetyStock() != null ? stock.getSafetyStock() : 0;
+            agg.addSafetyStock(safety);
+            // 只在第一次设置药品基本信息
+            if (agg.getDrugCode() == null) {
+                agg.setDrugCode(drug.getDrugCode());
+                agg.setDrugName(drug.getName());
+                agg.setSpecification(drug.getSpecification());
+                agg.setUnit(drug.getUnit());
+                agg.setUnitPrice(drug.getUnitPrice());
             }
 
-            int deficit = safetyStock - currentStock; // 该仓库缺货量
-
-            PurchaseSuggestionDTO dto = new PurchaseSuggestionDTO();
-            dto.setDrugId(drugId);
-            dto.setWarehouseId(stock.getWarehouseId());   // 关联仓库
-            dto.setDrugCode(agg.getDrugCode());
-            dto.setDrugName(agg.getDrugName());
-            dto.setSpecification(agg.getSpecification());
-            dto.setUnit(agg.getUnit());
-            dto.setCurrentStock(currentStock);
-            dto.setSafetyStock(safetyStock);
-            dto.setSuggestedQuantity(deficit);            // 建议采购该仓库的缺货量
-            dto.setUnitPrice(agg.getUnitPrice());
-            dto.setPredictedUsage(predictedUsage);
-
-            suggestions.add(dto);
+            drugWarehouseMap.computeIfAbsent(drugId, k -> new ArrayList<>()).add(stock);
         }
-    }
 
-    return suggestions;
-}
+
+// 4. 批量获取历史用量并一次性预测
+        int historyDays = 30;
+        int leadTime = 7;
+
+// 批量查询所有药品的历史用量（已经优化过的批量 SQL）
+        List<Long> allDrugIds = new ArrayList<>(drugAggMap.keySet());
+        List<DailyUsageDTO> allUsages = prescriptionDetailMapper.getDailyUsageBatch(allDrugIds, historyDays);
+
+// 按 drugId 分组
+        Map<Long, List<DailyUsageDTO>> usageMap = allUsages.stream()
+                .collect(Collectors.groupingBy(DailyUsageDTO::getDrugId));
+
+// 构造 drugId -> pastUsage 的完整数据
+        Map<Long, List<Integer>> drugUsageMap = new HashMap<>();
+        for (Long drugId : drugAggMap.keySet()) {
+            List<DailyUsageDTO> rawUsage = usageMap.getOrDefault(drugId, Collections.emptyList());
+            List<Integer> fullUsage = fillMissingDays(rawUsage, historyDays);
+            drugUsageMap.put(drugId, fullUsage);
+        }
+
+// 一次性批量预测
+        long t3 = System.currentTimeMillis();
+        Map<Long, Double> predictionMap = predictionClient.predictBatch(drugUsageMap, leadTime);
+        log.info("全部预测耗时: {}ms", System.currentTimeMillis() - t3);
+        // 5. 生成采购建议（按总库存决策，按仓库拆分建议）
+        List<PurchaseSuggestionDTO> suggestions = new ArrayList<>();
+
+        for (Map.Entry<Long, DrugAggregate> entry : drugAggMap.entrySet()) {
+            Long drugId = entry.getKey();
+            DrugAggregate agg = entry.getValue();
+            int totalStock = agg.getTotalStock();
+            int totalSafetyStock = agg.getTotalSafetyStock();
+            double predictedUsage = predictionMap.getOrDefault(drugId, 0.0);
+
+            int suggestedBySafety = Math.max(0, totalSafetyStock - totalStock);
+            int suggestedByPrediction = (int) Math.max(0, predictedUsage - totalStock);
+            int totalSuggested = Math.max(suggestedBySafety, suggestedByPrediction);
+
+            if (totalSuggested == 0) {
+                continue; // 总库存足够，无需采购
+            }
+
+            List<WarehouseDrugStock> warehouseStocks = drugWarehouseMap.getOrDefault(drugId, Collections.emptyList());
+
+            for (WarehouseDrugStock stock : warehouseStocks) {
+                int currentStock = stock.getStockQuantity() != null ? stock.getStockQuantity() : 0;
+                int safetyStock = stock.getSafetyStock() != null ? stock.getSafetyStock() : 0;
+                if (currentStock >= safetyStock) {
+                    continue; // 该仓库库存充足
+                }
+
+                int deficit = safetyStock - currentStock; // 该仓库缺货量
+                PurchaseSuggestionDTO dto = new PurchaseSuggestionDTO();
+                dto.setDrugId(drugId);
+                dto.setWarehouseId(stock.getWarehouseId());
+                dto.setWarehouseName(warehouseNameMap.getOrDefault(stock.getWarehouseId(), "未知仓库"));
+                dto.setDrugCode(agg.getDrugCode());
+                dto.setDrugName(agg.getDrugName());
+                dto.setSpecification(agg.getSpecification());
+                dto.setUnit(agg.getUnit());
+                dto.setCurrentStock(currentStock);
+                dto.setSafetyStock(safetyStock);
+                dto.setSuggestedQuantity(deficit);
+                dto.setUnitPrice(agg.getUnitPrice());
+                dto.setPredictedUsage(predictedUsage);
+
+                suggestions.add(dto);
+            }
+        }
+
+        return suggestions;
+    }
 
     /**
      * 将数据库查询的每日用量列表补全为连续N天的列表（缺省填0）
@@ -190,7 +239,6 @@ public List<PurchaseSuggestionDTO> generateSuggestions() {
      * 内部聚合类（用于按药品聚合库存信息）
      */
     private static class DrugAggregate {
-        // getters and setters
         @Setter
         @Getter
         private String drugCode;
@@ -215,17 +263,14 @@ public List<PurchaseSuggestionDTO> generateSuggestions() {
         private Integer safetyStock;
 
         public void addStock(Integer stock) {
-
             if (stock != null) this.totalStock += stock;
         }
         public void addSafetyStock(Integer safety) {
             if (safety != null) this.totalSafetyStock += safety;
         }
 
-        // getters and setters 需要添加 totalSafetyStock 的 getter/setter
         public Integer getTotalSafetyStock() { return totalSafetyStock; }
         public void setTotalSafetyStock(Integer totalSafetyStock) { this.totalSafetyStock = totalSafetyStock; }
-
     }
 
     @Override
@@ -282,40 +327,50 @@ public List<PurchaseSuggestionDTO> generateSuggestions() {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public PurchaseOrder updateOrder(PurchaseOrderUpdateDTO updateDTO) {
-        PurchaseOrder order = this.getById(updateDTO.getId());
-        if (order == null || order.getIsDeleted() == 1) {
-            throw new BusinessException("采购订单不存在");
+        try {
+            RetryHelper.retryOnOptimisticLock(() -> {
+                PurchaseOrder latest = this.getById(updateDTO.getId());
+                if (latest == null || latest.getIsDeleted() == 1) {
+                    throw new BusinessException("采购订单不存在");
+                }
+                // 只允许修改待处理的订单信息
+                if (!Objects.equals(latest.getStatus(), PurchaseOrderStatus.PENDING.getCode())) {
+                    throw new BusinessException("只有待处理的订单可以修改基本信息");
+                }
+                if (StringUtils.hasText(updateDTO.getSupplierName())) {
+                    latest.setSupplierName(updateDTO.getSupplierName());
+                }
+                if (StringUtils.hasText(updateDTO.getSupplierContact())) {
+                    latest.setSupplierContact(updateDTO.getSupplierContact());
+                }
+                if (StringUtils.hasText(updateDTO.getSupplierPhone())) {
+                    latest.setSupplierPhone(updateDTO.getSupplierPhone());
+                }
+                if (updateDTO.getExpectedDeliveryTime() != null) {
+                    latest.setExpectedDeliveryTime(updateDTO.getExpectedDeliveryTime());
+                }
+                if (StringUtils.hasText(updateDTO.getRemark())) {
+                    latest.setRemark(updateDTO.getRemark());
+                }
+                // 如果修改了状态，需校验合法性
+                if (updateDTO.getStatus() != null) {
+                    // 简单校验：不能从已完成/已取消改回
+                    if (latest.getStatus() == PurchaseOrderStatus.COMPLETED.getCode() ||
+                            latest.getStatus() == PurchaseOrderStatus.CANCELLED.getCode()) {
+                        throw new BusinessException("已完成或已取消的订单不能修改状态");
+                    }
+                    latest.setStatus(updateDTO.getStatus());
+                }
+                boolean success = this.updateById(latest);
+                if (!success) {
+                    throw new OptimisticLockingFailureException("更新订单失败");
+                }
+                return true;
+            }, 3);
+        } catch (OptimisticLockingFailureException e) {
+            throw new BusinessException("订单已被他人修改，请刷新后重试");
         }
-        // 只允许修改待处理的订单信息
-        if (!Objects.equals(order.getStatus(), PurchaseOrderStatus.PENDING.getCode())) {
-            throw new BusinessException("只有待处理的订单可以修改基本信息");
-        }
-        if (StringUtils.hasText(updateDTO.getSupplierName())) {
-            order.setSupplierName(updateDTO.getSupplierName());
-        }
-        if (StringUtils.hasText(updateDTO.getSupplierContact())) {
-            order.setSupplierContact(updateDTO.getSupplierContact());
-        }
-        if (StringUtils.hasText(updateDTO.getSupplierPhone())) {
-            order.setSupplierPhone(updateDTO.getSupplierPhone());
-        }
-        if (updateDTO.getExpectedDeliveryTime() != null) {
-            order.setExpectedDeliveryTime(updateDTO.getExpectedDeliveryTime());
-        }
-        if (StringUtils.hasText(updateDTO.getRemark())) {
-            order.setRemark(updateDTO.getRemark());
-        }
-        // 如果修改了状态，需校验合法性
-        if (updateDTO.getStatus() != null) {
-            // 简单校验：不能从已完成/已取消改回
-            if (order.getStatus() == PurchaseOrderStatus.COMPLETED.getCode() ||
-                    order.getStatus() == PurchaseOrderStatus.CANCELLED.getCode()) {
-                throw new BusinessException("已完成或已取消的订单不能修改状态");
-            }
-            order.setStatus(updateDTO.getStatus());
-        }
-        this.updateById(order);
-        return order;
+        return this.getById(updateDTO.getId());
     }
 
     @Override
@@ -348,33 +403,53 @@ public List<PurchaseSuggestionDTO> generateSuggestions() {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void cancelOrder(Long orderId, String reason, Long operatorId, String operatorName) {
-        PurchaseOrder order = this.getById(orderId);
-        if (order == null || order.getIsDeleted() == 1) {
-            throw new BusinessException("采购订单不存在");
+        try {
+            RetryHelper.retryOnOptimisticLock(() -> {
+                PurchaseOrder latest = this.getById(orderId);
+                if (latest == null || latest.getIsDeleted() == 1) {
+                    throw new BusinessException("采购订单不存在");
+                }
+                // 只有待处理和已确认的订单可以取消
+                if (latest.getStatus() != PurchaseOrderStatus.PENDING.getCode() &&
+                        latest.getStatus() != PurchaseOrderStatus.APPROVED.getCode()) {
+                    throw new BusinessException("只有待处理或已确认的订单可以取消");
+                }
+                latest.setStatus(PurchaseOrderStatus.CANCELLED.getCode());
+                latest.setCompletionTime(LocalDateTime.now());
+                latest.setRemark((latest.getRemark() == null ? "" : latest.getRemark()) + " 取消原因：" + reason);
+                boolean success = this.updateById(latest);
+                if (!success) {
+                    throw new OptimisticLockingFailureException("取消失败");
+                }
+                return true;
+            }, 3);
+        } catch (OptimisticLockingFailureException e) {
+            throw new BusinessException("订单已被他人修改，取消失败，请刷新后重试");
         }
-        // 只有待处理和已确认的订单可以取消
-        if (order.getStatus() != PurchaseOrderStatus.PENDING.getCode() &&
-                order.getStatus() != PurchaseOrderStatus.APPROVED.getCode()) {
-            throw new BusinessException("只有待处理或已确认的订单可以取消");
-        }
-        order.setStatus(PurchaseOrderStatus.CANCELLED.getCode());
-        order.setCompletionTime(LocalDateTime.now());
-        order.setRemark((order.getRemark() == null ? "" : order.getRemark()) + " 取消原因：" + reason);
-        this.updateById(order);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void approveOrder(Long orderId, Long operatorId, String operatorName) {
-        PurchaseOrder order = this.getById(orderId);
-        if (order == null || order.getIsDeleted() == 1) {
-            throw new BusinessException("采购订单不存在");
+        try {
+            RetryHelper.retryOnOptimisticLock(() -> {
+                PurchaseOrder latest = this.getById(orderId);
+                if (latest == null || latest.getIsDeleted() == 1) {
+                    throw new BusinessException("采购订单不存在");
+                }
+                if (latest.getStatus() != PurchaseOrderStatus.PENDING.getCode()) {
+                    throw new BusinessException("只有待处理的订单可以确认");
+                }
+                latest.setStatus(PurchaseOrderStatus.APPROVED.getCode());
+                boolean success = this.updateById(latest);
+                if (!success) {
+                    throw new OptimisticLockingFailureException("确认失败");
+                }
+                return true;
+            }, 3);
+        } catch (OptimisticLockingFailureException e) {
+            throw new BusinessException("订单状态已被他人修改，确认失败，请刷新后重试");
         }
-        if (order.getStatus() != PurchaseOrderStatus.PENDING.getCode()) {
-            throw new BusinessException("只有待处理的订单可以确认");
-        }
-        order.setStatus(PurchaseOrderStatus.APPROVED.getCode());
-        this.updateById(order);
     }
 
     @Override
@@ -384,9 +459,14 @@ public List<PurchaseSuggestionDTO> generateSuggestions() {
         if (order == null || order.getIsDeleted() == 1) {
             throw new BusinessException("采购订单不存在");
         }
-        // 只有已确认的订单可以收货
-        if (order.getStatus() != PurchaseOrderStatus.APPROVED.getCode()) {
-            throw new BusinessException("只有已确认的订单可以收货");
+        if (order.getStatus() == PurchaseOrderStatus.COMPLETED.getCode()
+                || order.getStatus() == PurchaseOrderStatus.CANCELLED.getCode()) {
+            throw new BusinessException("订单已完成或已取消，无法收货");
+        }
+        // 只有已确认和部分收货订单可以收货
+        if (order.getStatus() != PurchaseOrderStatus.APPROVED.getCode()
+                && order.getStatus() != PurchaseOrderStatus.PARTIALLY_RECEIVED.getCode()) {
+            throw new BusinessException("只有已确认或部分收货的订单可以收货");
         }
 
         // 获取订单所有明细
@@ -449,27 +529,51 @@ public List<PurchaseSuggestionDTO> generateSuggestions() {
             }
         }
 
-        // 更新订单状态
-        if (allCompleted) {
-            order.setStatus(PurchaseOrderStatus.COMPLETED.getCode());
-            order.setCompletionTime(LocalDateTime.now());
-        } else {
-            order.setStatus(PurchaseOrderStatus.PARTIALLY_RECEIVED.getCode());
+        // ========== 乐观锁重试更新订单状态 ==========
+        int maxRetries = 3;
+        for (int attempt = 0; attempt < maxRetries; attempt++) {
+            PurchaseOrder latest = this.getById(order.getId());
+            if (latest == null || latest.getIsDeleted() == 1) {
+                throw new BusinessException("订单不存在");
+            }
+            // 收货过程中订单状态必须仍为已确认或部分收货
+            if (!Objects.equals(latest.getStatus(), PurchaseOrderStatus.APPROVED.getCode())
+                    && !Objects.equals(latest.getStatus(), PurchaseOrderStatus.PARTIALLY_RECEIVED.getCode())) {
+                throw new BusinessException("订单状态已变更，收货失败");
+            }
+            if (allCompleted) {
+                latest.setStatus(PurchaseOrderStatus.COMPLETED.getCode());
+                latest.setCompletionTime(LocalDateTime.now());
+            } else {
+                latest.setStatus(PurchaseOrderStatus.PARTIALLY_RECEIVED.getCode());
+            }
+            try {
+                if (this.updateById(latest)) {
+                    break; // 更新成功
+                }
+            } catch (OptimisticLockingFailureException e) {
+                if (attempt == maxRetries - 1) {
+                    throw new BusinessException("订单在收货过程中已被他人修改，请刷新后重试");
+                }
+                continue;
+            }
+            // 非乐观锁异常但更新失败（极少情况）
+            if (attempt == maxRetries - 1) {
+                throw new BusinessException("订单在收货过程中已被他人修改，请刷新后重试");
+            }
         }
-        this.updateById(order);
+        // ===========================================
     }
 
     /**
      * 生成订单号：PO + yyyyMMdd + 4位序号（每日重置）
      */
     private String generateOrderNo() {
-        synchronized (orderNoLock) {
-            String datePrefix = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"));
-            String prefix = "PO" + datePrefix;
-            Integer maxSeq = baseMapper.getMaxOrderSeqForToday(prefix);
-            int nextSeq = (maxSeq == null ? 0 : maxSeq) + 1;
-            return prefix + String.format("%04d", nextSeq);
-        }
+        String datePrefix = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"));
+        String key = "PO" + datePrefix;    // 序列键
+        baseMapper.incrementSeq(key);      // 原子递增并设置 LAST_INSERT_ID
+        int seq = baseMapper.getLastInsertId(); // 获取自增后的值
+        return key + String.format("%04d", seq);
     }
 
     /**
@@ -515,11 +619,18 @@ public List<PurchaseSuggestionDTO> generateSuggestions() {
             dd.setAmount(d.getAmount());
             dd.setReceivedQuantity(d.getReceivedQuantity());
             dd.setRemark(d.getRemark());
+            // 设置仓库信息
+            dd.setWarehouseId(d.getWarehouseId());
+            if (d.getWarehouseId() != null) {
+                Warehouse warehouse = warehouseMapper.selectById(d.getWarehouseId());
+                dd.setWarehouseName(warehouse != null ? warehouse.getWarehouseName() : "未知仓库");
+            }
             return dd;
         }).collect(Collectors.toList());
         dto.setDetails(detailDTOs);
         return dto;
     }
+
     @Override
     public long countToday() {
         return purchaseOrderMapper.selectCount(new QueryWrapper<PurchaseOrder>()

@@ -77,7 +77,10 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
             log.error("【库存预警检查】药品信息为空，无法进行预警检查");
             return;
         }
-
+        if (drug.getStatus() == 0) {
+            log.info("【库存预警检查】药品ID={} 已停用，跳过", drug.getId());
+            return;
+        }
         log.info("【库存预警检查开始】药品ID: {}, 药品名称: {}, 旧库存: {}, 新库存: {}",
                 drug.getId(), drug.getName(), oldStockQuantity, newStockQuantity);
 
@@ -102,7 +105,7 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
         }
 
         Drug drug = drugMapper.selectById(drugId);
-        if (drug == null || drug.getIsDeleted() == 1) {
+        if (drug == null || drug.getIsDeleted() == 1 || drug.getStatus() == 0) {
             log.error("【批次过期预警检查】药品ID={}不存在或已删除", drugId);
             return;
         }
@@ -132,9 +135,27 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
                 checkExpiredBatchWarning(drug, batch, Math.abs(daysToExpiry));
                 // 更新批次状态为已过期（如果当前状态不是2或3）
                 if (batch.getStatus() != null && (batch.getStatus() == 1 || batch.getStatus() == null)) {
-                    batch.setStatus((byte) 4); // 4代表已过期
-                    drugBatchMapper.updateById(batch);
-                    log.info("【批次状态更新】批次ID: {}, 批次号: {}, 状态已更新为已过期", batch.getId(), batch.getBatchNumber());
+                    // ========== 添加乐观锁重试 ==========
+                    boolean updateSuccess = false;
+                    int maxRetries = 3;
+                    for (int attempt = 0; attempt < maxRetries; attempt++) {
+                        DrugBatch latestBatch = drugBatchMapper.selectById(batch.getId());
+                        if (latestBatch == null) break;
+                        latestBatch.setStatus((byte) 4); // 4代表已过期
+                        if (drugBatchMapper.updateById(latestBatch) > 0) {
+                            updateSuccess = true;
+                            log.info("【批次状态更新】批次ID: {}, 批次号: {}, 状态已更新为已过期", batch.getId(), batch.getBatchNumber());
+                            break;
+                        }
+                        if (attempt == maxRetries - 1) {
+                            log.error("【批次状态更新失败】批次ID: {} 乐观锁冲突，更新失败", batch.getId());
+                        }
+                    }
+                    if (!updateSuccess) {
+                        // 状态更新失败，不影响预警生成，仅记录日志
+                        log.warn("【批次状态更新跳过】批次ID: {} 更新失败，继续检查", batch.getId());
+                    }
+                    // ====================================
                 }
             }
             // 2. 检查即将过期批次（30天内过期）
@@ -184,11 +205,22 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
             try {
                 Integer currentStock = drug.getStockQuantity() != null ? drug.getStockQuantity() : 0;
                 checkInventoryWarning(drug, currentStock, currentStock);
-                // 2. 批次过期预警检查（新增）
                 checkBatchExpiryWarningInternal(drug.getId());
-
-                // 3. 数据一致性预警检查（新增）
                 checkSingleDrugAndCreateWarning(drug);
+
+                // ========== 新增：仓库级低库存预警 ==========
+                // 查询该药品在所有仓库的库存记录
+                List<WarehouseDrugStock> warehouseStocks = warehouseDrugStockMapper.selectList(
+                        new LambdaQueryWrapper<WarehouseDrugStock>()
+                                .eq(WarehouseDrugStock::getDrugId, drug.getId())
+                );
+                for (WarehouseDrugStock ws : warehouseStocks) {
+                    Integer currentWarehouseStock = ws.getStockQuantity();
+                    // 传入 oldStock = newStock = currentWarehouseStock，方法内部会处理持续低于的情况
+                    checkWarehouseLowStock(drug, ws.getWarehouseId(), currentWarehouseStock, currentWarehouseStock);
+                }
+                // =========================================
+
                 processedCount++;
             } catch (Exception e) {
                 log.error("【批量预警检查异常】药品ID: {}, 药品名称: {}, 错误: {}",
@@ -211,29 +243,42 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
             throw new IllegalArgumentException("预警ID不能为空");
         }
 
-        DrugWarning warning = drugWarningMapper.selectById(warningId);
-        if (warning == null) {
-            throw new IllegalArgumentException("预警ID=" + warningId + "不存在");
+        int maxRetries = 3;
+        for (int attempt = 0; attempt < maxRetries; attempt++) {
+            DrugWarning warning = drugWarningMapper.selectById(warningId);
+            if (warning == null) {
+                throw new IllegalArgumentException("预警ID=" + warningId + "不存在");
+            }
+            Long currentUserId = SecurityUtil.getCurrentUserId();
+            String currentUsername = SecurityUtil.getCurrentUsername();
+            warning.setIsProcessed((byte) 1);
+            warning.setProcessedBy(currentUserId);
+            warning.setProcessedTime(LocalDateTime.now());
+            // 如果有处理备注，可以添加到备注中（需要扩展表结构或使用现有字段）
+            // 这里假设有remark字段，如果没有可以使用warning_msg拼接
+            if (processRemark != null && !processRemark.trim().isEmpty()) {
+                String newMsg = warning.getWarningMsg() + " [处理备注：" + processRemark + "]";
+                warning.setWarningMsg(newMsg);
+            }
+            if (currentUsername != null) {
+                warning.setProcessRemark("处理人：" + currentUsername + "，处理时间：" +
+                        LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+            }
+            if (drugWarningMapper.updateById(warning) > 0) {
+                log.info("【预警已处理】预警ID: {}, 药品ID: {}, 备注: {}",
+                        warningId, warning.getDrugId(), processRemark);
+                return;
+            }
+            // 乐观锁冲突检查
+            DrugWarning fresh = drugWarningMapper.selectById(warningId);
+            if (fresh != null && !fresh.getVersion().equals(warning.getVersion())) {
+                if (attempt == maxRetries - 1) {
+                    throw new BusinessException(400, "预警已被他人处理，请刷新后重试");
+                }
+                continue;
+            }
+            throw new BusinessException(500, "处理预警失败");
         }
-        Long currentUserId = SecurityUtil.getCurrentUserId();
-        String currentUsername = SecurityUtil.getCurrentUsername();
-        warning.setIsProcessed((byte) 1);
-        warning.setProcessedBy(currentUserId);
-        warning.setProcessedTime(LocalDateTime.now());
-        //warning.setWarningTime(LocalDateTime.now());
-        // 如果有处理备注，可以添加到备注中（需要扩展表结构或使用现有字段）
-        // 这里假设有remark字段，如果没有可以使用warning_msg拼接
-        if (processRemark != null && !processRemark.trim().isEmpty()) {
-            String newMsg = warning.getWarningMsg() + " [处理备注：" + processRemark + "]";
-            warning.setWarningMsg(newMsg);
-        }
-        if (currentUsername != null) {
-            warning.setProcessRemark("处理人：" + currentUsername + "，处理时间：" +
-                    LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
-        }
-        drugWarningMapper.updateById(warning);
-        log.info("【预警已处理】预警ID: {}, 药品ID: {}, 备注: {}",
-                warningId, warning.getDrugId(), processRemark);
     }
 
     /**
@@ -487,32 +532,32 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
             return;
         }
         if (warningType != 9) {
-        LambdaQueryWrapper<DrugWarning> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(DrugWarning::getDrugId, drug.getId())
-                .eq(DrugWarning::getWarningType, warningType)
-                .eq(DrugWarning::getIsProcessed, 0)
-                .eq(DrugWarning::getIsDeleted, 0);
+            LambdaQueryWrapper<DrugWarning> wrapper = new LambdaQueryWrapper<>();
+            wrapper.eq(DrugWarning::getDrugId, drug.getId())
+                    .eq(DrugWarning::getWarningType, warningType)
+                    .eq(DrugWarning::getIsProcessed, 0)
+                    .eq(DrugWarning::getIsDeleted, 0);
 
-        long existingWarningCount = drugWarningMapper.selectCount(wrapper);
+            long existingWarningCount = drugWarningMapper.selectCount(wrapper);
 
-        // 如果没有未处理的同类预警，则创建新预警
-        if (existingWarningCount == 0) {
-            DrugWarning warning = new DrugWarning();
-            warning.setDrugId(drug.getId());
-            warning.setWarningType(warningType.byteValue());
-            warning.setWarningMsg(warningMsg);
-            //warning.setWarningTime(LocalDateTime.now());
-           warning.setIsProcessed((byte) 0);
-            warning.setIsDeleted((byte) 0);
+            // 如果没有未处理的同类预警，则创建新预警
+            if (existingWarningCount == 0) {
+                DrugWarning warning = new DrugWarning();
+                warning.setDrugId(drug.getId());
+                warning.setWarningType(warningType.byteValue());
+                warning.setWarningMsg(warningMsg);
+                //warning.setWarningTime(LocalDateTime.now());
+                warning.setIsProcessed((byte) 0);
+                warning.setIsDeleted((byte) 0);
 
-            drugWarningMapper.insert(warning);
-            log.debug("【创建预警记录】药品ID: {}, 预警类型: {}, 消息: {}",
-                    drug.getId(), warningType, warningMsg);
-        } else {
-            log.debug("【跳过重复预警】药品ID: {}, 预警类型: {} 已有未处理预警",
-                    drug.getId(), warningType);
-        }
-    }}
+                drugWarningMapper.insert(warning);
+                log.debug("【创建预警记录】药品ID: {}, 预警类型: {}, 消息: {}",
+                        drug.getId(), warningType, warningMsg);
+            } else {
+                log.debug("【跳过重复预警】药品ID: {}, 预警类型: {} 已有未处理预警",
+                        drug.getId(), warningType);
+            }
+        }}
 
     /**
      * 标记预警为已处理
@@ -597,32 +642,26 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
         return todayWarningCount == 0;
     }
 
-    /**
-     * 获取药品的未处理预警数量
-     */
     //public long getUnprocessedWarningCount(Long drugId) {
-      //  LambdaQueryWrapper<DrugWarning> wrapper = new LambdaQueryWrapper<>();
-        //wrapper.eq(DrugWarning::getDrugId, drugId)
-          //      .eq(DrugWarning::getIsProcessed, 0)
-            //    .eq(DrugWarning::getIsDeleted, 0);
+    //  LambdaQueryWrapper<DrugWarning> wrapper = new LambdaQueryWrapper<>();
+    //wrapper.eq(DrugWarning::getDrugId, drugId)
+    //      .eq(DrugWarning::getIsProcessed, 0)
+    //    .eq(DrugWarning::getIsDeleted, 0);
 //
-   //      return drugWarningMapper.selectCount(wrapper);
+    //      return drugWarningMapper.selectCount(wrapper);
     //}
 
-    /**
-     * 获取药品的所有预警列表
-     */
     //public List<DrugWarning> getDrugWarnings(Long drugId, Boolean isProcessed) {
-        //LambdaQueryWrapper<DrugWarning> wrapper = new LambdaQueryWrapper<>();
-        //wrapper.eq(DrugWarning::getDrugId, drugId)
-            //    .eq(DrugWarning::getIsDeleted, 0)
-          //      .orderByDesc(DrugWarning::getWarningTime);
+    //LambdaQueryWrapper<DrugWarning> wrapper = new LambdaQueryWrapper<>();
+    //wrapper.eq(DrugWarning::getDrugId, drugId)
+    //    .eq(DrugWarning::getIsDeleted, 0)
+    //      .orderByDesc(DrugWarning::getWarningTime);
 
-        //if (isProcessed != null) {
-          //  wrapper.eq(DrugWarning::getIsProcessed, isProcessed ? 1 : 0);
-        //}
+    //if (isProcessed != null) {
+    //  wrapper.eq(DrugWarning::getIsProcessed, isProcessed ? 1 : 0);
+    //}
 
-      //  return drugWarningMapper.selectList(wrapper);
+    //  return drugWarningMapper.selectList(wrapper);
     //}
     @Override
     public IPage<DrugWarningDTO> pageQuery(DrugWarningQuery query) {
@@ -695,34 +734,45 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
     public boolean processWarning(Long warningId) {
         try {
             // 使用TransactionTemplate确保事务
-            transactionTemplate.execute(status -> {
-                // 把原来的事务逻辑放在这里
-                DrugWarning warning = drugWarningMapper.selectById(warningId);
-                if (warning == null) {
-                    throw new RuntimeException("预警不存在");
+            return transactionTemplate.execute(status -> {
+                int maxRetries = 3;
+                for (int attempt = 0; attempt < maxRetries; attempt++) {
+                    DrugWarning warning = drugWarningMapper.selectById(warningId);
+                    if (warning == null) {
+                        throw new RuntimeException("预警不存在");
+                    }
+                    // 获取当前处理人信息
+                    Long currentUserId = SecurityUtil.getCurrentUserId();
+                    String currentUsername = SecurityUtil.getCurrentUsername();
+                    warning.setIsProcessed((byte) 1);
+                    warning.setProcessedBy(currentUserId);
+                    if (currentUsername != null) {
+                        warning.setProcessRemark("处理人：" + currentUsername + "，处理时间：" +
+                                LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+                    }
+                    if (drugWarningMapper.updateById(warning) > 0) {
+                        log.info("预警已处理，预警ID: {}, 药品ID: {}, 处理人ID: {}, 处理人: {}",
+                                warningId, warning.getDrugId(), currentUserId, currentUsername);
+                        return true;
+                    }
+                    // 乐观锁冲突检查
+                    DrugWarning fresh = drugWarningMapper.selectById(warningId);
+                    if (fresh != null && !fresh.getVersion().equals(warning.getVersion())) {
+                        if (attempt == maxRetries - 1) {
+                            throw new RuntimeException("预警已被他人处理，请刷新后重试");
+                        }
+                        continue;
+                    }
+                    throw new RuntimeException("处理预警失败");
                 }
-                // 获取当前处理人信息
-                Long currentUserId = SecurityUtil.getCurrentUserId();
-                String currentUsername = SecurityUtil.getCurrentUsername();
-                warning.setIsProcessed((byte) 1);
-                warning.setProcessedBy(currentUserId);
-                if (currentUsername != null) {
-                    warning.setProcessRemark("处理人：" + currentUsername + "，处理时间：" +
-                            LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
-                }
-
-
-                //warning.setWarningTime(LocalDateTime.now());
-                drugWarningMapper.updateById(warning);
-                log.info("预警已处理，预警ID: {}, 药品ID: {}, 处理人ID: {}, 处理人: {}",
-                        warningId, warning.getDrugId(), currentUserId, currentUsername);
-                return true;
+                return false;
             });
-
-            return true;
+        } catch (RuntimeException e) {
+            log.error("处理预警失败", e);
+            throw e; // 抛出以便上层感知
         } catch (Exception e) {
             log.error("处理预警失败", e);
-            return false;
+            throw new BusinessException(500, "处理预警失败: " + e.getMessage());
         }
     }
 
@@ -888,7 +938,8 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
         try {
             // 1. 获取药品列表
             LambdaQueryWrapper<Drug> drugWrapper = new LambdaQueryWrapper<>();
-            drugWrapper.eq(Drug::getIsDeleted, 0);
+            drugWrapper.eq(Drug::getIsDeleted, 0)
+                       .eq(Drug::getStatus, 1);
             if (drugId != null) {
                 drugWrapper.eq(Drug::getId, drugId);
             }
@@ -927,7 +978,10 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
      */
     private boolean checkSingleDrugAndCreateWarning(Drug drug) {
         boolean warningCreated = false;
-
+        if (drug.getStatus() == 0) {
+            log.debug("【一致性检查】药品ID={} 已停用，跳过", drug.getId());
+            return false;
+        }
         // 检查是否已有未处理的一致性预警
         if (hasExistingConsistencyWarning(drug.getId())) {
             log.debug("【一致性检查】药品ID={} 已有未处理的一致性预警，跳过", drug.getId());
@@ -1290,18 +1344,44 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
 
                     if (changed) {
                         // 条件不再满足，标记为已处理
-                        warning.setIsProcessed((byte) 1);
-                        warning.setProcessRemark("数据已变化，自动处理");
-                        warning.setWarningTime(LocalDateTime.now());
-                        drugWarningMapper.updateById(warning);
-                        processed++;
+                        // ========== 乐观锁重试 ==========
+                        boolean success = false;
+                        int maxRetries = 3;
+                        for (int attempt = 0; attempt < maxRetries; attempt++) {
+                            DrugWarning latestWarning = drugWarningMapper.selectById(warning.getId());
+                            if (latestWarning == null) break;
+                            latestWarning.setIsProcessed((byte) 1);
+                            latestWarning.setProcessRemark("数据已变化，自动处理");
+                            latestWarning.setWarningTime(LocalDateTime.now());
+                            if (drugWarningMapper.updateById(latestWarning) > 0) {
+                                success = true;
+                                processed++;
+                                break;
+                            }
+                            if (attempt == maxRetries - 1) {
+                                log.error("【重新检查预警】标记预警失败，ID: {} 乐观锁冲突", warning.getId());
+                            }
+                        }
+                        // =================================
                     } else {
                         // 条件仍然满足，检查是否需要更新
                         Drug drug = drugMapper.selectById(warning.getDrugId());
                         if (drug != null && shouldUpdateWarning(warning, drug)) {
-                            updateWarningMessage(warning, drug);
-                            drugWarningMapper.updateById(warning);
-                            updated++;
+                            // ========== 乐观锁重试 ==========
+                            int maxRetries = 3;
+                            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                                DrugWarning latestWarning = drugWarningMapper.selectById(warning.getId());
+                                if (latestWarning == null) break;
+                                updateWarningMessage(latestWarning, drug);
+                                if (drugWarningMapper.updateById(latestWarning) > 0) {
+                                    updated++;
+                                    break;
+                                }
+                                if (attempt == maxRetries - 1) {
+                                    log.error("【重新检查预警】更新消息失败，ID: {} 乐观锁冲突", warning.getId());
+                                }
+                            }
+                            // =================================
                         }
                     }
                 } catch (Exception e) {
@@ -1334,7 +1414,7 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
             return false;
         }
         Drug drug = drugMapper.selectById(warning.getDrugId());
-        if (drug == null || drug.getIsDeleted() == 1) {
+        if (drug == null || drug.getIsDeleted() == 1|| drug.getStatus() == 0) {
             return true; // 药品已删除，标记为已处理
         }
 
@@ -1583,7 +1663,9 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
         wrapper.eq(DrugWarning::getDrugId, drug.getId())
                 .eq(DrugWarning::getWarehouseId, warehouseId)
                 .eq(DrugWarning::getWarningType, 13)
-                .eq(DrugWarning::getIsProcessed, 0);
+                .eq(DrugWarning::getIsProcessed, 0)
+                .eq(DrugWarning::getIsDeleted, 0);  // 修正：之前重复 eq(IsProcessed,0) 已改为 eq(IsDeleted,0)
+
         if (drugWarningMapper.selectCount(wrapper) > 0) return;
 
         DrugWarning warning = new DrugWarning();
@@ -1604,6 +1686,7 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
                 .eq(DrugWarning::getWarehouseId, warehouseId)
                 .eq(DrugWarning::getWarningType, 13)
                 .eq(DrugWarning::getIsProcessed, 0)
+                .eq(DrugWarning::getIsDeleted, 0)  // 修正：之前重复 eq(IsProcessed,0) 已改为 eq(IsDeleted,0)
                 .set(DrugWarning::getIsProcessed, 1)
                 .set(DrugWarning::getProcessedTime, LocalDateTime.now());
         drugWarningMapper.update(null, wrapper);
@@ -1616,11 +1699,8 @@ public class DrugWarningServiceImpl extends ServiceImpl<DrugWarningMapper, DrugW
                 .eq(DrugWarning::getWarehouseId, warehouseId)
                 .eq(DrugWarning::getWarningType, 13)
                 .ge(DrugWarning::getWarningTime, todayStart)
+                .eq(DrugWarning::getIsProcessed, 0)
                 .eq(DrugWarning::getIsDeleted, 0);
         return drugWarningMapper.selectCount(wrapper) == 0;
     }
-
-
-
-
 }

@@ -14,4 +14,5 @@ public class TransferSuggestionVO {
     private String targetWarehouseName;
     private Integer transferQuantity;
     private Integer deficit;          // 缺货数量
+    private Integer availableStock;   // 目标仓库可用库存（富余量）
 }

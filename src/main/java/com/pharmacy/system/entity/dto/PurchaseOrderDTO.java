@@ -36,5 +36,7 @@ public class PurchaseOrderDTO {
         private BigDecimal amount;
         private Integer receivedQuantity;
         private String remark;
+        private Long warehouseId;
+        private String warehouseName;
     }
 }

@@ -38,7 +38,8 @@ public class WarehouseTransfer implements Serializable {
 
     @TableField("transfer_status")
     private Byte transferStatus;
-
+    @Version
+    private Integer version;
 
 
     @TableLogic

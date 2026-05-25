@@ -43,8 +43,7 @@ public class InventoryMovement implements Serializable  {
     @TableField(value = "created_by", fill = FieldFill.INSERT)
     private String createdBy;
     private Long patientId;        // 患者ID
-    @TableField(value = "create_time", fill = FieldFill.INSERT)
-    private LocalDateTime createTime;
+
     // 新增的处方号字段
     @TableField("prescription_no")
     private String prescriptionNo;  // 处方号

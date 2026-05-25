@@ -2,11 +2,14 @@ package com.pharmacy.system.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.pharmacy.system.common.BusinessException;
 import com.pharmacy.system.common.UserException;
+import com.pharmacy.system.common.utils.RetryHelper;
 import com.pharmacy.system.entity.SysUser;
 import com.pharmacy.system.mapper.SysUserMapper;
 import com.pharmacy.system.service.SysUserService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -16,9 +19,8 @@ import java.util.List;
 import java.util.*;
 import lombok.extern.slf4j.Slf4j;
 
-import org.springframework.web.bind.annotation.*;
 import org.springframework.transaction.annotation.Transactional;
-import java.util.*;
+
 @Slf4j
 @Service
 @Transactional(rollbackFor = Exception.class)
@@ -53,6 +55,7 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
         queryWrapper.eq(SysUser::getUsername, username.trim());
         return this.count(queryWrapper) > 0;
     }
+
     @Override
     public boolean updateBatchStatus(List<Long> userIds, Byte status) {
         if (userIds == null || userIds.isEmpty()) {
@@ -65,19 +68,27 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 
         log.info("批量更新用户状态: IDs={}, Status={}", userIds, status);
 
-        // 查询所有用户
-        List<SysUser> users = this.listByIds(userIds);
-        if (users.size() != userIds.size()) {
-            throw UserException.userNotFound();
-        }
+        // 使用重试机制处理乐观锁冲突
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            // 每次重试都重新获取最新用户列表
+            List<SysUser> users = this.listByIds(userIds);
+            if (users.size() != userIds.size()) {
+                throw UserException.userNotFound();
+            }
 
-        // 批量更新状态
-        users.forEach(user -> {
-            user.setStatus(status);
-            user.setUpdateTime(LocalDateTime.now());
-        });
+            // 批量更新状态
+            users.forEach(user -> {
+                user.setStatus(status);
+                user.setUpdateTime(LocalDateTime.now());
+            });
 
-        return this.updateBatchById(users);
+            boolean success = this.updateBatchById(users);
+            if (!success) {
+                // 触发重试
+                throw new OptimisticLockingFailureException("批量更新状态失败，版本冲突");
+            }
+            return true;
+        }, 3);
     }
 
     @Override
@@ -131,6 +142,7 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
         return user;
     }
 
+
     @Override
     public boolean updateUserWithValidation(SysUser user) {
         log.info("开始更新用户: ID={}", user.getId());
@@ -146,7 +158,7 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
             throw UserException.userNotFound();
         }
 
-        // 3. 如果用户名被修改，检查新用户名是否已存在
+        // 3. 如果用户名被修改，检查新用户名是否已存在（只在首次执行，重试时无需重复校验）
         if (StringUtils.hasText(user.getUsername()) &&
                 !existingUser.getUsername().equals(user.getUsername())) {
             if (isUsernameExists(user.getUsername())) {
@@ -155,18 +167,29 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
             }
         }
 
-        // 4. 不更新的字段置为null
-        user.setPassword(null); // 密码有单独的修改接口
-        user.setUpdateTime(LocalDateTime.now());
+        // 使用重试机制处理乐观锁冲突
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            SysUser latest = this.getById(user.getId());
+            if (latest == null) {
+                throw UserException.userNotFound();
+            }
 
-        // 5. 更新
-        boolean success = this.updateById(user);
-        if (success) {
-            log.info("用户更新成功: ID={}", user.getId());
-        } else {
-            log.error("用户更新失败: ID={}", user.getId());
-        }
-        return success;
+            // 只更新允许修改的业务字段
+            latest.setUsername(user.getUsername());
+            latest.setRealName(user.getRealName());
+            latest.setRoleId(user.getRoleId());
+            latest.setDepartment(user.getDepartment());
+            latest.setUpdateTime(LocalDateTime.now());
+
+            boolean success = this.updateById(latest);
+            if (success) {
+                log.info("用户更新成功: ID={}", user.getId());
+            } else {
+                log.error("用户更新失败: ID={}", user.getId());
+                throw new OptimisticLockingFailureException("乐观锁冲突");
+            }
+            return success;
+        }, 3);
     }
 
     @Override
@@ -174,7 +197,6 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
         log.info("开始修改密码: ID={}", userId);
         // 1. 参数验证
         if (userId == null || userId <= 0) {
-
             throw new IllegalArgumentException("用户ID无效");
         }
 
@@ -199,14 +221,22 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
         validatePasswordStrength(newPassword);
 
         // 5. 更新密码
-        user.setPassword(passwordEncoder.encode(newPassword));
-        user.setUpdateTime(LocalDateTime.now());
-
-        boolean success = this.updateById(user);
-        if (success) {
-            log.info("密码修改成功: ID={}", userId);
-        }
-        return success;
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            SysUser latest = this.getById(userId);
+            if (latest == null) {
+                throw UserException.userNotFound();
+            }
+            latest.setPassword(passwordEncoder.encode(newPassword));
+            latest.setUpdateTime(LocalDateTime.now());
+            boolean success = this.updateById(latest);
+            if (success) {
+                log.info("密码修改成功: ID={}", userId);
+            } else {
+                // ★ 抛出异常触发重试
+                throw new OptimisticLockingFailureException("乐观锁冲突");
+            }
+            return success;
+        }, 3);
     }
 
     @Override
@@ -226,14 +256,22 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
         String password = StringUtils.hasText(newPassword) ? newPassword : "123456";
         validatePasswordStrength(password);
 
-        user.setPassword(passwordEncoder.encode(password));
-        user.setUpdateTime(LocalDateTime.now());
-
-        boolean success = this.updateById(user);
-        if (success) {
-            log.info("密码重置成功: ID={}", userId);
-        }
-        return success;
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            SysUser latest = this.getById(userId);
+            if (latest == null) {
+                throw UserException.userNotFound();
+            }
+            latest.setPassword(passwordEncoder.encode(password));
+            latest.setUpdateTime(LocalDateTime.now());
+            boolean success = this.updateById(latest);
+            if (success) {
+                log.info("密码重置成功: ID={}", userId);
+            } else {
+                // ★ 抛出异常触发重试
+                throw new OptimisticLockingFailureException("乐观锁冲突");
+            }
+            return success;
+        }, 3);
     }
 
     @Override
@@ -253,14 +291,22 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
             throw UserException.userNotFound();
         }
 
-        user.setStatus(status);
-        user.setUpdateTime(LocalDateTime.now());
-
-        boolean success = this.updateById(user);
-        if (success) {
-            log.info("用户状态更新成功: ID={}, Status={}", userId, status);
-        }
-        return success;
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            SysUser latest = this.getById(userId);
+            if (latest == null) {
+                throw UserException.userNotFound();
+            }
+            latest.setStatus(status);
+            latest.setUpdateTime(LocalDateTime.now());
+            boolean success = this.updateById(latest);
+            if (success) {
+                log.info("用户状态更新成功: ID={}, Status={}", userId, status);
+            } else {
+                // ★ 抛出异常触发重试
+                throw new OptimisticLockingFailureException("乐观锁冲突");
+            }
+            return success;
+        }, 3);
     }
 
     @Override
@@ -288,7 +334,12 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 
         // 更新最后登录时间
         user.setUpdateTime(LocalDateTime.now());
-        this.updateById(user);
+        try {
+            this.updateById(user);
+        } catch (OptimisticLockingFailureException e) {
+            log.warn("更新最后登录时间失败（版本冲突），用户ID: {}", user.getId());
+            // 登录成功但更新时间失败，不影响主流程
+        }
         log.info("登录成功: ID={}, Username={}", user.getId(), username);
         return user;
     }

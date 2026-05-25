@@ -1,5 +1,6 @@
 package com.pharmacy.system.mapper;
 
+import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.pharmacy.system.entity.InventoryMovement;
 import org.apache.ibatis.annotations.Param;
 
@@ -12,7 +13,7 @@ import java.util.Map;
 * @createDate 2026-01-13 15:48:20
 * @Entity generator.InventoryMovement
 */
-public interface InventoryMovementMapper {
+public interface InventoryMovementMapper extends BaseMapper<InventoryMovement> {
 
     int deleteByPrimaryKey(Long id);
 

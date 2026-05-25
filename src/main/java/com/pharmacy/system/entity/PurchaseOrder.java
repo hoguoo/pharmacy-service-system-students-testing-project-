@@ -81,7 +81,11 @@ public class PurchaseOrder {
      */
     @TableField(fill = FieldFill.INSERT_UPDATE)
     private LocalDateTime updateTime;
-
+    /**
+     *版本号防止并发
+     */
+    @Version
+    private Integer version;
     /**
      * 备注
      */

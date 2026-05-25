@@ -2,6 +2,7 @@ package com.pharmacy.system.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.pharmacy.system.common.utils.SecurityUtil;
+import com.pharmacy.system.common.utils.TransactionUtils;
 import  com.pharmacy.system.mapper.DrugBatchMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
@@ -16,9 +17,7 @@ import com.pharmacy.system.entity.query.DrugBatchQuery;
 import com.pharmacy.system.entity.request.BatchCreateRequest;
 import com.pharmacy.system.entity.request.BatchUpdateRequest;
 import com.pharmacy.system.mapper.*;
-import com.pharmacy.system.service.DrugBatchService;
-import com.pharmacy.system.service.DrugWarningService;
-import com.pharmacy.system.service.WarehouseService;
+import com.pharmacy.system.service.*;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.hibernate.validator.internal.util.stereotypes.Lazy;
@@ -61,8 +60,10 @@ public class DrugBatchServiceImpl extends ServiceImpl<DrugBatchMapper, DrugBatch
     private DrugWarningService drugWarningService; // 新增注入
     @Resource
     private WarehouseDrugStockMapper warehouseDrugStockMapper;
+    @Resource
+    private WarningAsyncService warningAsyncService;
     @Lazy
-    @Autowired
+    @Resource
     private WarehouseService warehouseService;; // 用于同步仓库库存
     @Resource
     private PrescriptionMapper prescriptionMapper;
@@ -76,162 +77,140 @@ public class DrugBatchServiceImpl extends ServiceImpl<DrugBatchMapper, DrugBatch
             String currentUsername = SecurityUtil.getCurrentUsername();
             log.info("当前操作人: {}, 用户ID: {}", currentUsername, currentUserId);
 
-        // 1. 校验药品是否存在
-        Drug drug = drugMapper.selectById(request.getDrugId());
-        if (drug == null || drug.getIsDeleted() == 1) {
-            throw new BusinessException(404, "药品不存在或已删除");
-        }
-        String batchNumber = generateBatchNumber();
-        request.setBatchNumber(batchNumber);
-        // 2. 校验仓库是否存在
-        LambdaQueryWrapper<Warehouse> warehouseWrapper = new LambdaQueryWrapper<>();
-        warehouseWrapper.eq(Warehouse::getId, request.getWarehouseId())
-                .eq(Warehouse::getIsDeleted, 0);
-        Warehouse warehouse = warehouseMapper.selectOne(warehouseWrapper);
-        if (warehouse == null) {
-            log.warn("仓库不存在或已删除，仓库ID: {}", request.getWarehouseId());
-            throw new BusinessException(404, "仓库不存在或已删除");
-        }
-
-        // 3. 校验批次号是否重复
-        if (isBatchNumberExists(request.getBatchNumber())) {
-            log.warn("批次号已存在: {}", request.getBatchNumber());
-            throw new BusinessException(400, "批次号已存在: " + request.getBatchNumber());
-        }
-
-        // 4. 校验有效期
-        if (request.getExpiryDate().isBefore(request.getManufactureDate())) {
-            log.warn("有效期至不能早于生产日期，有效期: {}，生产日期: {}",
-                    request.getExpiryDate(), request.getManufactureDate());
-            throw new BusinessException(400, "有效期至不能早于生产日期");
-        }
-
-        if (request.getExpiryDate().isBefore(LocalDate.now())) {
-            log.warn("有效期至不能是过去日期，有效期: {}", request.getExpiryDate());
-            throw new BusinessException(400, "有效期至不能是过去日期");
-        }
-
-        // 5. 创建批次记录
-        DrugBatch drugBatch = new DrugBatch();
-        BeanUtils.copyProperties(request, drugBatch);
-
-        // 手动设置创建时间和更新时间
-        //LocalDateTime now = LocalDateTime.now();
-        //drugBatch.setCreateTime(now);
-        //drugBatch.setUpdatedTime(now);
-
-        // 设置默认值 - 根据实际类型选择
-            //if (currentUserId != null) {
-                //drugBatch.setCreatedBy(currentUserId.toString());  // 假设字段类型是String
-                //drugBatch.setUpdatedBy(currentUserId.toString());
-            //}
-
-
-            drugBatch.setIsDeleted(0);      // 如果实体类是 Integer 类型
-
-        drugBatch.setStockQuantity(request.getQuantity());
-        drugBatch.setStatus((byte) 1);
-
-        // 生成追溯码前缀
-        if (drugBatch.getTraceCodePrefix() == null || drugBatch.getTraceCodePrefix().trim().isEmpty()) {
-            String prefix = "BATC" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmm"));
-            drugBatch.setTraceCodePrefix(prefix);
-        }
-
-        // 6. 保存批次
-        boolean saveSuccess = save(drugBatch);
-        if (!saveSuccess) {
-            throw new BusinessException(500, "创建批次失败");
-        }
-
-// 7. 更新药品总库存
-        int newTotalStock = drug.getStockQuantity() + request.getQuantity();
-        drug.setStockQuantity(newTotalStock);
-        drug.setWarehouseId(request.getWarehouseId());
-
-// 8. 更新药品的当前批次和效期
-        if (drug.getCurrentBatchId() == null ||
-                drug.getExpiryDate() == null ||
-                drug.getExpiryDate().isAfter(request.getExpiryDate())) {
-            drug.setCurrentBatchId(drugBatch.getId());
-            drug.setExpiryDate(request.getExpiryDate());
-        }
-
-// 必须设置更新时间，否则乐观锁可能失败
-        //drug.setUpdateTime(LocalDateTime.now());
-
-// 重要：重新查询一次药品，确保version是最新的
-        Drug freshDrug = drugMapper.selectById(drug.getId());
-        if (freshDrug != null) {
-            // 将修改的字段设置到freshDrug上
-            freshDrug.setStockQuantity(newTotalStock);
-            freshDrug.setWarehouseId(request.getWarehouseId());
-            //freshDrug.setUpdateTime(LocalDateTime.now());
-
-            if (drug.getCurrentBatchId() == null ||
-                    drug.getExpiryDate() == null ||
-                    drug.getExpiryDate().isAfter(request.getExpiryDate())) {
-                freshDrug.setCurrentBatchId(drugBatch.getId());
-                freshDrug.setExpiryDate(request.getExpiryDate());
+            // 1. 校验药品是否存在
+            Drug drug = drugMapper.selectById(request.getDrugId());
+            if (drug == null || drug.getIsDeleted() == 1) {
+                throw new BusinessException(404, "药品不存在或已删除");
+            }
+            String batchNumber = generateBatchNumber();
+            request.setBatchNumber(batchNumber);
+            // 2. 校验仓库是否存在
+            LambdaQueryWrapper<Warehouse> warehouseWrapper = new LambdaQueryWrapper<>();
+            warehouseWrapper.eq(Warehouse::getId, request.getWarehouseId())
+                    .eq(Warehouse::getIsDeleted, 0);
+            Warehouse warehouse = warehouseMapper.selectOne(warehouseWrapper);
+            if (warehouse == null) {
+                log.warn("仓库不存在或已删除，仓库ID: {}", request.getWarehouseId());
+                throw new BusinessException(404, "仓库不存在或已删除");
             }
 
-            // 使用freshDrug进行更新，它包含最新的version
-            drugMapper.updateById(freshDrug);
-        }
-        // 9. 记录库存变动
-        recordInventoryMovement(drugBatch, "IN", request.getQuantity(), "批次入库",null, null, null);
+            // 3. 校验批次号是否重复
+            if (isBatchNumberExists(request.getBatchNumber())) {
+                log.warn("批次号已存在: {}", request.getBatchNumber());
+                throw new BusinessException(400, "批次号已存在: " + request.getBatchNumber());
+            }
+
+            // 4. 校验有效期
+            if (request.getExpiryDate().isBefore(request.getManufactureDate())) {
+                log.warn("有效期至不能早于生产日期，有效期: {}，生产日期: {}",
+                        request.getExpiryDate(), request.getManufactureDate());
+                throw new BusinessException(400, "有效期至不能早于生产日期");
+            }
+
+            if (request.getExpiryDate().isBefore(LocalDate.now())) {
+                log.warn("有效期至不能是过去日期，有效期: {}", request.getExpiryDate());
+                throw new BusinessException(400, "有效期至不能是过去日期");
+            }
+
+            // ========== 新：提前计算操作前库存（必须在任何写操作之前） ==========
+            final int oldTotalStock = drug.getStockQuantity();          // 入库前药品总库存
+            final int newTotalStock = oldTotalStock + request.getQuantity(); // 入库后药品总库存
+
+            // 基于批次表计算操作前该仓库下该药品的库存（与异步查询新库存数据源统一）
+            final int oldWarehouseStock = drugBatchMapper.selectList(
+                    new LambdaQueryWrapper<DrugBatch>()
+                            .eq(DrugBatch::getDrugId, request.getDrugId())
+                            .eq(DrugBatch::getWarehouseId, request.getWarehouseId())
+                            .eq(DrugBatch::getIsDeleted, 0)
+                            .eq(DrugBatch::getStatus, 1)   // 只统计在库批次
+            ).stream().mapToInt(DrugBatch::getStockQuantity).sum();
+            // ================================================================
+
+            // 5. 创建批次记录
+            DrugBatch drugBatch = new DrugBatch();
+            BeanUtils.copyProperties(request, drugBatch);
+            drugBatch.setIsDeleted(0);
+            drugBatch.setStockQuantity(request.getQuantity());
+            drugBatch.setStatus((byte) 1);
+
+            // 生成追溯码前缀
+            if (drugBatch.getTraceCodePrefix() == null || drugBatch.getTraceCodePrefix().trim().isEmpty()) {
+                String prefix = "BATC" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmm"));
+                drugBatch.setTraceCodePrefix(prefix);
+            }
+
+            // 6. 保存批次
+            boolean saveSuccess = save(drugBatch);
+            if (!saveSuccess) {
+                throw new BusinessException(500, "创建批次失败");
+            }
+
+            // 7-8. 更新药品总库存、仓库、当前批次（带乐观锁重试，保留原逻辑）
+            int maxRetries = 3;
+            boolean drugUpdated = false;
+            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                Drug freshDrug = drugMapper.selectById(drug.getId());
+                if (freshDrug == null) {
+                    throw new BusinessException(500, "药品不存在");
+                }
+                freshDrug.setStockQuantity(newTotalStock);
+                freshDrug.setWarehouseId(request.getWarehouseId());
+                // 更新当前批次和效期（保留原有逻辑）
+                if (drug.getCurrentBatchId() == null ||
+                        drug.getExpiryDate() == null ||
+                        drug.getExpiryDate().isAfter(request.getExpiryDate())) {
+                    freshDrug.setCurrentBatchId(drugBatch.getId());
+                    freshDrug.setExpiryDate(request.getExpiryDate());
+                }
+                int rows = drugMapper.updateById(freshDrug);
+                if (rows > 0) {
+                    drugUpdated = true;
+                    break;
+                }
+                if (attempt == maxRetries - 1) {
+                    throw new BusinessException(500, "更新药品总库存失败，请重试");
+                }
+            }
+
+            // 9. 记录库存变动（保留原逻辑）
+            recordInventoryMovement(drugBatch, "IN", request.getQuantity(), "批次入库", null, null, null);
+
+            // 10. 同步仓库库存（保留原逻辑，异常不中断主流程）
             if (warehouseService != null) {
                 try {
-                    // 直接调用仓库同步方法
                     warehouseService.adjustStockFromBatchChange(
                             drugBatch.getWarehouseId(),
                             drugBatch.getDrugId(),
                             drugBatch.getId(),
-                            request.getQuantity()  // 注意：这里是入库数量
+                            request.getQuantity()
                     );
                     log.info("【仓库同步】创建批次时同步仓库库存，批次ID: {}, 数量: {}",
                             drugBatch.getId(), request.getQuantity());
                 } catch (Exception e) {
                     log.error("【仓库同步失败】创建批次时同步仓库库存失败，批次ID: {}, 错误: {}",
                             drugBatch.getId(), e.getMessage());
-                    // 注意：这里不能抛出异常，否则会影响主业务流程
                 }
             }
-// ========== 新增：库存预警检查 ==========
-            try {
-                // 重新查询最新的药品信息（确保包含更新后的库存）
-                Drug latestDrug = drugMapper.selectById(request.getDrugId());
-                if (latestDrug != null) {
-                    // 计算入库前的旧库存（新批次入库前，药品总库存减去本批次数量）
-                    Integer oldTotalStock = latestDrug.getStockQuantity() - request.getQuantity();
-                    // 1. 药品总库存预警（原有逻辑）
-                    drugWarningService.checkInventoryWarning(latestDrug, oldTotalStock, latestDrug.getStockQuantity());
 
-                    // 2. 仓库级低库存预警（新增）
-                    // 对于新批次，该仓库该药品的旧库存需要从仓库库存表中查询
-                    WarehouseDrugStock stock = warehouseDrugStockMapper.selectOne(
-                            new LambdaQueryWrapper<WarehouseDrugStock>()
-                                    .eq(WarehouseDrugStock::getWarehouseId, request.getWarehouseId())
-                                    .eq(WarehouseDrugStock::getDrugId, request.getDrugId())
-                    );
-                    if (stock != null) {
-                        Integer oldWarehouseStock = stock.getStockQuantity() - request.getQuantity(); // 入库前的仓库库存
-                        Integer newWarehouseStock = stock.getStockQuantity();                         // 入库后的仓库库存
-                        drugWarningService.checkWarehouseLowStock(latestDrug, request.getWarehouseId(), oldWarehouseStock, newWarehouseStock);
-                    }
-                }
-            } catch (Exception e) {
-                log.error("创建批次库存预警检查失败，药品ID: {}, 错误: {}", request.getDrugId(), e.getMessage());
-            }
-// ========== 预警检查结束 ==========
-        log.info("创建批次成功，批次ID: {}, 批次号: {}, 操作人: {}", drugBatch.getId(), drugBatch.getBatchNumber(), currentUsername);
-        return drugBatch;
+            // ========== 新：注册事务提交后异步预警（替换原同步预警代码） ==========
+            TransactionUtils.afterCommit(() -> {
+                warningAsyncService.triggerAsync(
+                        request.getDrugId(),
+                        oldTotalStock,
+                        newTotalStock,
+                        request.getWarehouseId(),
+                        oldWarehouseStock       // 基于批次汇总的旧仓库库存
+                );
+            });
+            // ================================================================
+
+            log.info("创建批次成功，批次ID: {}, 批次号: {}, 操作人: {}", drugBatch.getId(), drugBatch.getBatchNumber(), currentUsername);
+            return drugBatch;
+
         } catch (BusinessException e) {
-            // 业务异常直接抛出，会被GlobalExceptionHandler处理
             log.warn("创建药品批次业务异常: {}", e.getMessage());
             throw e;
         } catch (Exception e) {
-            // 捕获所有未处理的异常，转换为业务异常
             log.error("创建药品批次未知异常，请求参数: {}", request, e);
             throw new BusinessException(500, "创建药品批次失败: " + e.getMessage());
         }
@@ -243,188 +222,145 @@ public class DrugBatchServiceImpl extends ServiceImpl<DrugBatchMapper, DrugBatch
         log.info("更新批次信息，批次ID: {}, 请求参数: {}", batchId, request);
 
         try {
-            DrugBatch existBatch = getById(batchId);
-            if (existBatch == null || existBatch.getIsDeleted() == 1) {
-                throw new BusinessException(404, "批次不存在或已删除");
-            }
-            // 记录当前版本
-            Integer currentVersion = existBatch.getVersion();
-            Integer oldStockQuantity = existBatch.getStockQuantity();
-            Integer oldQuantity = existBatch.getQuantity(); // 记录原入库数量
-
-            // 1. 先确定新的入库数量
-            Integer newQuantity = request.getQuantity() != null ?
-                    request.getQuantity() : existBatch.getQuantity();
-
-            // ========== 新增：自动计算库存调整 ==========
-            Integer newStockQuantity = request.getStockQuantity();
-
-            // 如果只更新了入库数量，没有指定库存数量，则等额调整库存
-            if (request.getQuantity() != null && request.getStockQuantity() == null) {
-                // 等额调整库存：库存变化量 = 新入库数量 - 原入库数量
-                int quantityChange = newQuantity - oldQuantity;
-                newStockQuantity = oldStockQuantity + quantityChange;
-
-                // 确保库存不为负数
-                if (newStockQuantity < 0) {
-                    newStockQuantity = 0;
+            int maxRetries = 3;
+            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                DrugBatch existBatch = getById(batchId);
+                if (existBatch == null || existBatch.getIsDeleted() == 1) {
+                    throw new BusinessException(404, "批次不存在或已删除");
                 }
 
-                // 确保库存不超过入库数量
-                if (newStockQuantity > newQuantity) {
-                    newStockQuantity = newQuantity;
-                }
+                // 记录本次尝试的旧值（用于后续预警和库存计算）
+                final Integer currentVersion = existBatch.getVersion();
+                final Integer oldStockQuantity = existBatch.getStockQuantity();
+                final Integer oldQuantity = existBatch.getQuantity();
+                final Long drugId = existBatch.getDrugId();
+                final Long warehouseId = existBatch.getWarehouseId();
 
-                log.info("【自动库存调整】批次ID={}，入库: {}→{}，库存: {}→{}",
-                        batchId, oldQuantity, newQuantity, oldStockQuantity, newStockQuantity);
-            } else if (request.getStockQuantity() != null) {
-                // 如果指定了库存数量，使用指定值
-                newStockQuantity = request.getStockQuantity();
-            } else {
-                // 都没有指定，使用原库存
-                newStockQuantity = oldStockQuantity;
-            }
-            // ========== 新增结束 ==========
+                // ========== 预警准备：计算操作前仓库库存（基于批次汇总） ==========
+                final int oldWarehouseStock = drugBatchMapper.selectList(
+                        new LambdaQueryWrapper<DrugBatch>()
+                                .eq(DrugBatch::getDrugId, drugId)
+                                .eq(DrugBatch::getWarehouseId, warehouseId)
+                                .eq(DrugBatch::getIsDeleted, 0)
+                                .eq(DrugBatch::getStatus, 1)   // 只统计在库批次
+                ).stream().mapToInt(DrugBatch::getStockQuantity).sum();
+                // ============================================================
 
-            // 2. 验证库存数量
-            if (newStockQuantity < 0) {
-                throw new BusinessException(400, "库存数量不能为负数");
-            }
+                // 1. 计算新的入库数量和库存数量（原逻辑保持不变）
+                Integer newQuantity = request.getQuantity() != null ?
+                        request.getQuantity() : existBatch.getQuantity();
 
-            // 验证库存数量不能大于新的入库数量
-            if (newStockQuantity > newQuantity) {
-                throw new BusinessException(400,
-                        String.format("库存数量(%d)不能大于入库数量(%d)",
-                                newStockQuantity, newQuantity));
-            }
-
-            // 3. 更新字段
-            DrugBatch updateBatch = new DrugBatch();
-            updateBatch.setId(batchId);
-            updateBatch.setVersion(currentVersion);  // 设置版本号
-            if (request.getSupplier() != null) {
-                updateBatch.setSupplier(request.getSupplier());
-            }
-            if (request.getPurchasePrice() != null) {
-                updateBatch.setPurchasePrice(request.getPurchasePrice());
-            }
-
-            // 设置库存数量（无论是否指定，都使用计算出的newStockQuantity）
-            updateBatch.setStockQuantity(newStockQuantity);
-
-            if (request.getQuantity() != null) {
-                updateBatch.setQuantity(request.getQuantity());
-            }
-            if (request.getStatus() != null) {
-                updateBatch.setStatus(request.getStatus().byteValue());
-            }
-            if (request.getRemark() != null) {
-                updateBatch.setRemark(request.getRemark());
-            }
-            if (request.getExpiryDate() != null) {
-                updateBatch.setExpiryDate(request.getExpiryDate());
-            }
-            if (request.getManufactureDate() != null) {
-                updateBatch.setManufactureDate(request.getManufactureDate());
-            }
-
-            //updateBatch.setUpdatedTime(LocalDateTime.now());
-
-            boolean updateSuccess = updateById(updateBatch);
-            if (!updateSuccess) {
-                // 重新查询数据，检查是否因为版本冲突导致的失败
-                DrugBatch freshBatch = getById(batchId);
-                if (freshBatch != null && !freshBatch.getVersion().equals(currentVersion)) {
-                    throw new BusinessException(400, "数据已被其他用户修改，请刷新后重试");
+                Integer newStockQuantity;
+                // 如果只更新了入库数量，没有指定库存数量，则等额调整库存
+                if (request.getQuantity() != null && request.getStockQuantity() == null) {
+                    // 等额调整库存：库存变化量 = 新入库数量 - 原入库数量
+                    int quantityChange = newQuantity - oldQuantity;
+                    newStockQuantity = oldStockQuantity + quantityChange;
+                    // 确保库存不为负数
+                    if (newStockQuantity < 0) newStockQuantity = 0;
+                    // 确保库存不超过入库数量
+                    if (newStockQuantity > newQuantity) newStockQuantity = newQuantity;
+                    log.info("【自动库存调整】批次ID={}，入库: {}→{}，库存: {}→{}",
+                            batchId, oldQuantity, newQuantity, oldStockQuantity, newStockQuantity);
+                } else if (request.getStockQuantity() != null) {
+                    // 如果指定了库存数量，使用指定值
+                    newStockQuantity = request.getStockQuantity();
                 } else {
-                    throw new BusinessException(500, "更新批次失败");
+                    // 都没有指定，使用原库存
+                    newStockQuantity = oldStockQuantity;
                 }
-            }
-            // ========== 新增：如果更新了库存数量，记录库存变动 ==========
-            if (updateSuccess && (request.getQuantity() != null || request.getStockQuantity() != null)) {
-                try {
-                    // 计算库存变动量
-                    int stockChange = newStockQuantity - oldStockQuantity;
+                // ========== 新增结束 ==========
 
-                    if (stockChange != 0) {
-                        String movementType = stockChange > 0 ? "IN" : "OUT";
-                        String reason = "批次信息更新";
-                        String remark = String.format("批次[%s]入库: %d→%d，库存: %d→%d，变动量: %d",
-                                existBatch.getBatchNumber(), oldQuantity, newQuantity,
-                                oldStockQuantity, newStockQuantity, stockChange);
+                // 2. 验证库存数量
+                if (newStockQuantity < 0) {
+                    throw new BusinessException(400, "库存数量不能为负数");
+                }
+                if (newStockQuantity > newQuantity) {
+                    throw new BusinessException(400,
+                            String.format("库存数量(%d)不能大于入库数量(%d)", newStockQuantity, newQuantity));
+                }
 
-                        // 获取更新后的批次信息
-                        DrugBatch updatedBatch = getById(batchId);
+                // 3. 构建更新对象
+                DrugBatch updateBatch = new DrugBatch();
+                updateBatch.setId(batchId);
+                updateBatch.setVersion(currentVersion);// 设置版本号
+                if (request.getSupplier() != null) updateBatch.setSupplier(request.getSupplier());
+                if (request.getPurchasePrice() != null) updateBatch.setPurchasePrice(request.getPurchasePrice());
+                // 设置库存数量（无论是否指定，都使用计算出的newStockQuantity）
+                updateBatch.setStockQuantity(newStockQuantity);
+                if (request.getQuantity() != null) updateBatch.setQuantity(request.getQuantity());
+                if (request.getStatus() != null) updateBatch.setStatus(request.getStatus().byteValue());
+                if (request.getRemark() != null) updateBatch.setRemark(request.getRemark());
+                if (request.getExpiryDate() != null) updateBatch.setExpiryDate(request.getExpiryDate());
+                if (request.getManufactureDate() != null) updateBatch.setManufactureDate(request.getManufactureDate());
 
-                        // 记录库存变动
-                        recordInventoryMovement(
-                                updatedBatch,
-                                movementType,
-                                Math.abs(stockChange),
-                                remark,
-                                null, // 处方号（批次信息更新没有处方号）
-                                null,
-                                reason
-                        );
-
-                        log.info("【记录库存变动】批次ID: {}, 变动量: {}, 类型: {}",
-                                batchId, stockChange, movementType);
-
-                        // 更新药品总库存
-                        if (updatedBatch != null) {
-                            updateDrugTotalStock(updatedBatch.getDrugId(), stockChange);
+                boolean updateSuccess = updateById(updateBatch);
+                if (!updateSuccess) {
+                    // 重新查询数据，检查是否因为版本冲突导致的失败
+                    DrugBatch freshBatch = getById(batchId);
+                    if (freshBatch != null && !freshBatch.getVersion().equals(currentVersion)) {
+                        if (attempt == maxRetries - 1) {
+                            throw new BusinessException(400, "数据已被其他用户修改，请刷新后重试");
                         }
-                    } else if (request.getQuantity() != null) {
-                        // 即使库存没变，但入库数量变了，也记录日志
-                        log.info("【入库数量修正】批次ID: {}，入库数量从{}修正为{}，库存保持不变: {}",
-                                batchId, oldQuantity, newQuantity, oldStockQuantity);
+                        continue;   // 版本冲突，重试
+                    } else {
+                        throw new BusinessException(500, "更新批次失败");
+                    }
+                }
+
+                // ========== 更新成功，执行后续操作（记录库存变动、预警等） ==========
+                int stockChange = newStockQuantity - oldStockQuantity;
+
+                // 4. 记录库存变动
+                if (request.getQuantity() != null || request.getStockQuantity() != null) {
+                    try {
+                        if (stockChange != 0) {
+                            String movementType = stockChange > 0 ? "IN" : "OUT";
+                            String remark = String.format("批次[%s]入库: %d→%d，库存: %d→%d，变动量: %d",
+                                    existBatch.getBatchNumber(), oldQuantity, newQuantity,
+                                    oldStockQuantity, newStockQuantity, stockChange);
+                            DrugBatch updatedBatch = getById(batchId);
+                            recordInventoryMovement(updatedBatch, movementType, Math.abs(stockChange),
+                                    remark, null, null, "批次信息更新");
+                            log.info("【记录库存变动】批次ID: {}, 变动量: {}, 类型: {}", batchId, stockChange, movementType);
+
+                            // 5. 更新药品总库存（保留原逻辑）
+                            updateDrugTotalStock(drugId, stockChange);
+                        } else if (request.getQuantity() != null) {
+                            log.info("【入库数量修正】批次ID: {}，入库数量从{}修正为{}，库存保持不变: {}",
+                                    batchId, oldQuantity, newQuantity, oldStockQuantity);
+                        }
+                    } catch (Exception e) {
+                        log.error("【记录库存变动异常】批次ID: {}, 错误: {}", batchId, e.getMessage());
+                    }
+                }
+
+                // 6. 异步预警（替换原有混乱的预警代码）
+                try {
+                    // 获取更新后药品的总库存用于预警（此时updateDrugTotalStock已执行，需重新查询）
+                    Drug drug = drugMapper.selectById(drugId);
+                    if (drug != null) {
+                        Integer newTotalStock = drug.getStockQuantity();
+                        Integer oldTotalStock = newTotalStock - stockChange;   // 逆向计算操作前总库存
+
+                        TransactionUtils.afterCommit(() -> {
+                            warningAsyncService.triggerAsync(
+                                    drugId,
+                                    oldTotalStock,
+                                    newTotalStock,
+                                    warehouseId,
+                                    oldWarehouseStock       // 基于批次汇总的旧仓库库存
+                            );
+                        });
                     }
                 } catch (Exception e) {
-                    log.error("【记录库存变动异常】批次ID: {}, 错误: {}", batchId, e.getMessage());
-                    // 记录失败不影响主业务，继续执行
+                    log.error("注册异步预警失败，批次ID: {}, 错误: {}", batchId, e.getMessage());
                 }
+
+                log.info("更新批次结果: true, 批次ID: {}", batchId);
+                return true;
             }
-
-            // ========== 新增：如果更新了库存数量，进行预警检查 ==========
-            if (updateSuccess && (request.getQuantity() != null || request.getStockQuantity() != null)) {
-                try {
-                    DrugBatch batch = getById(batchId);
-                    if (batch != null) {
-                        Drug drug = drugMapper.selectById(batch.getDrugId());
-                        if (drug != null) {
-                            // 重新查询最新的库存
-                            drug = drugMapper.selectById(batch.getDrugId());
-                            if (drug != null) {
-                                // 获取原批次库存
-                                DrugBatch oldBatch = getById(batchId);
-                                if (oldBatch != null) {
-                                    // 计算药品库存变化
-                                    Integer stockChange = newStockQuantity - oldBatch.getStockQuantity();
-                                    if (stockChange != 0) {
-                                        // 计算旧库存
-                                        Integer oldDrugStock = drug.getStockQuantity() - stockChange;
-                                        // 1. 药品总库存预警
-                                        drugWarningService.checkInventoryWarning(drug, oldDrugStock, drug.getStockQuantity());
-                                        // 2. 仓库级低库存预警（批次库存变动）
-                                        drugWarningService.checkWarehouseLowStock(drug, batch.getWarehouseId(), oldBatch.getStockQuantity(), newStockQuantity);
-                                    }
-                                    DrugBatch updatedBatch = getById(batchId);
-                                    if (updatedBatch != null && request.getExpiryDate() != null && !request.getExpiryDate().equals(updatedBatch.getExpiryDate())) {
-                                        drugWarningService.checkBatchExpiryWarning(batchId);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    log.error("更新批次库存预警检查失败，批次ID: {}, 错误: {}", batchId, e.getMessage());
-                }
-            }
-            // ========== 预警检查结束 ==========
-
-            log.info("更新批次结果: {}", updateSuccess);
-            return updateSuccess;
-
+            return false;
         } catch (BusinessException e) {
             log.warn("更新批次业务异常，批次ID: {}，错误信息: {}", batchId, e.getMessage());
             throw e;
@@ -880,18 +816,18 @@ public class DrugBatchServiceImpl extends ServiceImpl<DrugBatchMapper, DrugBatch
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public boolean updateBatchStock(Long batchId, Integer quantityChange,String prescriptionNo,String transferNo, String reason) {
-
+    public boolean updateBatchStock(Long batchId, Integer quantityChange, String prescriptionNo,
+                                    String transferNo, String reason) {
         log.info("更新批次库存，批次ID: {}, 库存变化: {}, 处方号: {}, 原因: {}",
-                batchId, quantityChange, prescriptionNo,reason);
+                batchId, quantityChange, prescriptionNo, reason);
 
         try {
             String currentUsername = SecurityUtil.getCurrentUsername();
+            // 出库处方校验（保留原逻辑）
             if (quantityChange < 0 && prescriptionNo != null && !prescriptionNo.trim().isEmpty()) {
                 LambdaQueryWrapper<Prescription> wrapper = new LambdaQueryWrapper<>();
                 wrapper.eq(Prescription::getPrescriptionNo, prescriptionNo);
                 Prescription prescription = prescriptionMapper.selectOne(wrapper);
-
                 if (prescription == null) {
                     throw new BusinessException(400, "处方号不存在");
                 }
@@ -899,107 +835,112 @@ public class DrugBatchServiceImpl extends ServiceImpl<DrugBatchMapper, DrugBatch
                     throw new BusinessException(400, "处方未审核通过，不能出库");
                 }
             }
-            DrugBatch batch = getById(batchId);
-            if (batch == null || batch.getIsDeleted()== 1) {
-                throw new BusinessException(404, "批次不存在或已删除");
-            }
-            // 记录当前版本号
-            Integer currentVersion = batch.getVersion();
-            int newStock = batch.getStockQuantity() + quantityChange;
-            if (newStock < 0) {
-                throw new BusinessException(400, "库存数量不能为负数");
-            }
 
-            if (newStock > batch.getQuantity()) {
-                throw new BusinessException(400, "库存数量不能大于入库数量");
-            }
-
-            // 验证业务规则：出库时必须有处方号或原因
-            if (quantityChange < 0) { // 出库操作
-                // 使用 Java 自带的字符串判断
-                boolean hasPrescriptionNo = prescriptionNo != null && !prescriptionNo.trim().isEmpty();
-                boolean hasReason = reason != null && !reason.trim().isEmpty();
-
-                if (!hasPrescriptionNo && !hasReason) {
-                    throw new BusinessException(400, "出库操作必须填写处方号或出库原因");
+            int maxRetries = 3;
+            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                DrugBatch batch = getById(batchId);
+                if (batch == null || batch.getIsDeleted() == 1) {
+                    throw new BusinessException(404, "批次不存在或已删除");
                 }
-            }
 
-            DrugBatch updateBatch = new DrugBatch();
-            updateBatch.setId(batchId);
-            updateBatch.setStockQuantity(newStock);
-            //updateBatch.setUpdatedTime(LocalDateTime.now());
-            updateBatch.setVersion(currentVersion);
-            // 如果库存为0，更新状态为已出库
-            if (newStock == 0) {
-                updateBatch.setStatus((byte) 2); // 已出库
-            }
+                // 记录本次尝试的旧值（用于后续预警）
+                final Integer currentVersion = batch.getVersion();
+                final Long drugId = batch.getDrugId();
+                final Long warehouseId = batch.getWarehouseId();
 
-            boolean updateSuccess = updateById(updateBatch);
-            if (!updateSuccess) {
-                // 重新查询数据，检查是否因为版本冲突导致的失败
-                DrugBatch freshBatch = getById(batchId);
-                if (freshBatch != null && !freshBatch.getVersion().equals(currentVersion)) {
-                    throw new BusinessException(400, "数据已被其他用户修改，请刷新后重试");
-                } else {
-                    throw new BusinessException(500, "更新批次库存失败");
+                // ========== 预警准备：计算操作前仓库库存（基于批次汇总） ==========
+                final int oldWarehouseStock = drugBatchMapper.selectList(
+                        new LambdaQueryWrapper<DrugBatch>()
+                                .eq(DrugBatch::getDrugId, drugId)
+                                .eq(DrugBatch::getWarehouseId, warehouseId)
+                                .eq(DrugBatch::getIsDeleted, 0)
+                                .eq(DrugBatch::getStatus, 1)
+                ).stream().mapToInt(DrugBatch::getStockQuantity).sum();
+                // ============================================================
+
+                int newStock = batch.getStockQuantity() + quantityChange;
+                if (newStock < 0) {
+                    throw new BusinessException(400, "库存数量不能为负数");
                 }
-            }
-            // 记录库存变动
-            if (updateSuccess) {
+                if (newStock > batch.getQuantity()) {
+                    throw new BusinessException(400, "库存数量不能大于入库数量");
+                }
+
+                // 出库原因校验
+                if (quantityChange < 0) {
+                    boolean hasPrescriptionNo = prescriptionNo != null && !prescriptionNo.trim().isEmpty();
+                    boolean hasReason = reason != null && !reason.trim().isEmpty();
+                    if (!hasPrescriptionNo && !hasReason) {
+                        throw new BusinessException(400, "出库操作必须填写处方号或出库原因");
+                    }
+                }
+
+                DrugBatch updateBatch = new DrugBatch();
+                updateBatch.setId(batchId);
+                updateBatch.setStockQuantity(newStock);
+                updateBatch.setVersion(currentVersion);
+                if (newStock == 0) {
+                    updateBatch.setStatus((byte) 2); // 已出库
+                }
+
+                boolean updateSuccess = updateById(updateBatch);
+                if (!updateSuccess) {
+                    DrugBatch freshBatch = getById(batchId);
+                    if (freshBatch != null && !freshBatch.getVersion().equals(currentVersion)) {
+                        if (attempt == maxRetries - 1) {
+                            throw new BusinessException(400, "数据已被其他用户修改，请刷新后重试");
+                        }
+                        continue;
+                    } else {
+                        throw new BusinessException(500, "更新批次库存失败");
+                    }
+                }
+
+                // 更新成功，执行后续操作
                 String movementType = quantityChange > 0 ? "IN" : "OUT";
                 String remark = quantityChange > 0 ? "库存增加" : "库存减少";
-
-                recordInventoryMovement(batch, movementType, Math.abs(quantityChange), remark, prescriptionNo,transferNo,reason);
-
+                recordInventoryMovement(batch, movementType, Math.abs(quantityChange), remark,
+                        prescriptionNo, transferNo, reason);
                 // 更新药品总库存
-                updateDrugTotalStock(batch.getDrugId(), quantityChange);
-                try {
-                    // 获取批次信息
-                    DrugBatch currentBatch = getById(batchId);
+                updateDrugTotalStock(drugId, quantityChange);
 
-                    if (currentBatch != null && currentBatch.getWarehouseId() != null) {
-                        // 调用仓库模块的库存同步方法
-                        warehouseService.adjustStockFromBatchChange(
-                                currentBatch.getWarehouseId(),
-                                currentBatch.getDrugId(),
-                                batchId,
-                                quantityChange
-                        );
-
-                        log.info("【仓库库存同步】批次ID: {}, 变动量: {}, 已同步到仓库",
-                                batchId, quantityChange);
+                // 仓库库存同步（保留原逻辑，异常不中断）
+                if (warehouseId != null) {
+                    try {
+                        warehouseService.adjustStockFromBatchChange(warehouseId, drugId, batchId, quantityChange);
+                        log.info("【仓库库存同步】批次ID: {}, 变动量: {}, 已同步到仓库", batchId, quantityChange);
+                    } catch (Exception e) {
+                        log.error("【仓库同步失败】批次ID: {}, 错误: {}", batchId, e.getMessage());
                     }
-                } catch (Exception e) {
-                    log.error("【仓库同步失败】批次ID: {}, 错误: {}", batchId, e.getMessage());
-                    // 注意：这里不能抛出异常，否则会影响主业务流程
                 }
+
+                // ========== 异步预警（替换原有同步预警代码） ==========
                 try {
-                    Drug drug = drugMapper.selectById(batch.getDrugId());
+                    // 重新查询药品以获取更新后的总库存
+                    Drug drug = drugMapper.selectById(drugId);
                     if (drug != null) {
-                        // 重新查询最新的库存（因为刚刚更新过）
-                        drug = drugMapper.selectById(batch.getDrugId());
-                        if (drug != null) {
-                            // 计算旧库存
-                            Integer oldStock = drug.getStockQuantity() - quantityChange;
-                            // 1. 药品总库存预警
-                            drugWarningService.checkInventoryWarning(drug, oldStock, drug.getStockQuantity());
-                            // 2. 仓库级低库存预警（批次库存变动）
-                            Integer oldBatchStock = batch.getStockQuantity(); // 变动前的批次库存
-                            Integer newBatchStock = newStock;                 // 变动后的批次库存
-                            drugWarningService.checkWarehouseLowStock(drug, batch.getWarehouseId(), oldBatchStock, newBatchStock);
-                            drugWarningService.checkBatchExpiryWarning(drug.getId());
-                        }
+                        Integer newTotalStock = drug.getStockQuantity();
+                        Integer oldTotalStock = newTotalStock - quantityChange; // 逆推操作前总库存
+
+                        TransactionUtils.afterCommit(() -> {
+                            warningAsyncService.triggerAsync(
+                                    drugId,
+                                    oldTotalStock,
+                                    newTotalStock,
+                                    warehouseId,
+                                    oldWarehouseStock
+                            );
+                        });
                     }
                 } catch (Exception e) {
-                    log.error("库存预警检查失败，批次ID: {}, 错误: {}", batchId, e.getMessage());
+                    log.error("注册异步预警失败，批次ID: {}, 错误: {}", batchId, e.getMessage());
                 }
-                // ========== 预警检查结束 ==========
+                // =====================================================
+
+                log.info("更新批次库存结果: true");
+                return true;
             }
-
-            log.info("更新批次库存结果: {}", updateSuccess);
-            return updateSuccess;
-
+            return false;
         } catch (BusinessException e) {
             log.warn("更新批次库存业务异常，批次ID: {}，错误信息: {}", batchId, e.getMessage());
             throw e;
@@ -1125,61 +1066,44 @@ public class DrugBatchServiceImpl extends ServiceImpl<DrugBatchMapper, DrugBatch
             if (damageQuantity <= 0) {
                 throw new BusinessException(400, "报损数量必须大于0");
             }
-            // 验证原因不能为空
             if (reason == null || reason.trim().isEmpty()) {
                 throw new BusinessException(400, "报损原因不能为空");
             }
 
-            // 更新库存（减少）
-            boolean success = updateBatchStock(batchId, -damageQuantity,null,null,reason);
+            // 调用 updateBatchStock 完成库存扣减（该方法内部已包含异步预警）
+            boolean success = updateBatchStock(batchId, -damageQuantity, null, null, reason);
 
             if (success) {
-                // 重新查询批次，获取最新的版本号
-                DrugBatch freshBatch = getById(batchId);
-                if (freshBatch == null) {
-                    throw new BusinessException(404, "批次不存在");
-                }
-                // 记录报损信息
-                // 只有当报损后库存为0时，才将状态改为“已报损”(3)；否则状态保持为“在库”(1)
-                if (freshBatch.getStockQuantity() == 0) {
-                    DrugBatch updateBatch = new DrugBatch();
-                    updateBatch.setId(batchId);
-                    updateBatch.setStatus((byte) 3); // 已报损
-                    updateBatch.setVersion(freshBatch.getVersion());
-                    boolean statusUpdateSuccess = updateById(updateBatch);
-                    if (!statusUpdateSuccess) {
-                        // 重新查询检查版本冲突
-                        DrugBatch latestBatch = getById(batchId);
-                        if (latestBatch != null && !latestBatch.getVersion().equals(freshBatch.getVersion())) {
-                            throw new BusinessException(400, "更新状态失败，数据已被其他用户修改");
-                        }
-                        throw new BusinessException(500, "更新状态失败");
+                // 状态更新（保留原逻辑，带版本重试）
+                int maxRetries = 3;
+                for (int attempt = 0; attempt < maxRetries; attempt++) {
+                    DrugBatch freshBatch = getById(batchId);
+                    if (freshBatch == null) {
+                        throw new BusinessException(404, "批次不存在");
                     }
-                }
-                // ========== 新增：库存预警检查 ==========
-                try {
-                    DrugBatch batch = getById(batchId);
-                    if (batch != null) {
-                        Drug drug = drugMapper.selectById(batch.getDrugId());
-                        if (drug != null) {
-                            // 重新查询最新的库存
-                            drug = drugMapper.selectById(batch.getDrugId());
-                            if (drug != null) {
-                                // 计算旧库存
-                                Integer oldStock = drug.getStockQuantity() + damageQuantity;
-                                // 1. 药品总库存预警
-                                drugWarningService.checkInventoryWarning(drug, oldStock, drug.getStockQuantity());
-                                // 2. 仓库级低库存预警（批次库存变动）
-                                Integer oldBatchStock = batch.getStockQuantity() + damageQuantity; // 报损前的批次库存
-                                Integer newBatchStock = batch.getStockQuantity();                   // 报损后的批次库存
-                                drugWarningService.checkWarehouseLowStock(drug, batch.getWarehouseId(), oldBatchStock, newBatchStock);
+                    if (freshBatch.getStockQuantity() == 0) {
+                        DrugBatch updateBatch = new DrugBatch();
+                        updateBatch.setId(batchId);
+                        updateBatch.setStatus((byte) 3);  // 已报损
+                        updateBatch.setVersion(freshBatch.getVersion());
+
+                        boolean statusUpdateSuccess = updateById(updateBatch);
+                        if (!statusUpdateSuccess) {
+                            DrugBatch latestBatch = getById(batchId);
+                            if (latestBatch != null && !latestBatch.getVersion().equals(freshBatch.getVersion())) {
+                                if (attempt == maxRetries - 1) {
+                                    throw new BusinessException(400, "更新状态失败，数据已被其他用户修改");
+                                }
+                                continue;
                             }
+                            throw new BusinessException(500, "更新状态失败");
                         }
                     }
-                } catch (Exception e) {
-                    log.error("报损库存预警检查失败，批次ID: {}, 错误: {}", batchId, e.getMessage());
+                    break;  // 状态更新成功或无需更新状态时退出
                 }
-                // ========== 预警检查结束 ==========
+
+                // ===== 预警已由 updateBatchStock 内部触发，此处不再重复 =====
+                // 原来在此处的同步预警块已完全移除
             }
 
             return success;
@@ -1361,15 +1285,29 @@ public class DrugBatchServiceImpl extends ServiceImpl<DrugBatchMapper, DrugBatch
         // 库存不一致
         if (drug.getStockQuantity() != batchTotalStock) {
             int oldStock = drug.getStockQuantity();
-            drug.setStockQuantity(batchTotalStock);
-            drug.setUpdateTime(LocalDateTime.now());
-            drugMapper.updateById(drug);
+// 更新药品库存前，重新查询并加重试
+            boolean updateSuccess = false;
+            int maxRetries = 3;
+            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                Drug latestDrug = drugMapper.selectById(drug.getId());
+                if (latestDrug == null) break;
+                latestDrug.setStockQuantity(batchTotalStock);
+                latestDrug.setUpdateTime(LocalDateTime.now());
+                if (drugMapper.updateById(latestDrug) > 0) {
+                    updateSuccess = true;
+                    break;
+                }
+                if (attempt == maxRetries - 1) {
+                    log.error("【库存修复失败】药品ID={} 乐观锁冲突，更新失败", drug.getId());
+                }
+            }
 
-            // 记录库存变动
-            recordInventoryMovementWithoutBatch(drug, batchTotalStock - oldStock, oldStock, batchTotalStock);
-            stockChanged = true;
-            log.info("【库存已修复】药品ID={}, 名称={}, 库存从{}调整为{}",
-                    drug.getId(), drug.getName(), oldStock, batchTotalStock);
+            if (updateSuccess) {
+                recordInventoryMovementWithoutBatch(drug, batchTotalStock - oldStock, oldStock, batchTotalStock);
+                stockChanged = true;
+                log.info("【库存已修复】药品ID={}, 名称={}, 库存从{}调整为{}",
+                        drug.getId(), drug.getName(), oldStock, batchTotalStock);
+            }
         }
         // ========== 修复仓库不一致 ==========
         warehouseFixed = checkAndFixWarehouse(drug, batches);
@@ -1611,12 +1549,10 @@ public class DrugBatchServiceImpl extends ServiceImpl<DrugBatchMapper, DrugBatch
 
     private void updateDrugTotalStock(Long drugId, Integer quantityChange) {
         try {
-            Drug drug = drugMapper.selectById(drugId);
-            if (drug != null) {
-                int newTotalStock = drug.getStockQuantity() + quantityChange;
-                drug.setStockQuantity(newTotalStock);
-                drugMapper.updateById(drug);
-            }
+            LambdaUpdateWrapper<Drug> wrapper = new LambdaUpdateWrapper<>();
+            wrapper.eq(Drug::getId, drugId)
+                    .setSql("stock_quantity = stock_quantity + " + quantityChange);
+            drugMapper.update(null, wrapper);
         } catch (Exception e) {
             log.error("更新药品总库存失败，药品ID: {}", drugId, e);
             throw new BusinessException(500, "更新药品总库存失败");

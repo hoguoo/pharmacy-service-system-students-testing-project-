@@ -50,8 +50,8 @@
             <option name="tableUIInfoList">
               <list>
                 <TableUIInfo>
-                  <option name="className" value="Patient" />
-                  <option name="tableName" value="patient" />
+                  <option name="className" value="InventoryCheckDetail" />
+                  <option name="tableName" value="inventory_check_detail" />
                 </TableUIInfo>
               </list>
             </option>

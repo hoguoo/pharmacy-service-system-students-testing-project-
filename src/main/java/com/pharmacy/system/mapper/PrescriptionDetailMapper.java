@@ -57,4 +57,5 @@ public interface PrescriptionDetailMapper extends BaseMapper<PrescriptionDetail>
             "GROUP BY DATE(created_time) " +
             "ORDER BY date ASC")
     List<DailyUsageDTO> getDailyUsage(@Param("drugId") Long drugId, @Param("days") int days);
+    List<DailyUsageDTO> getDailyUsageBatch(@Param("drugIds") List<Long> drugIds, @Param("days") int days);
 }

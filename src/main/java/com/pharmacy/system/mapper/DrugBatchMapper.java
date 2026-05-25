@@ -1,6 +1,8 @@
 package com.pharmacy.system.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.pharmacy.system.entity.DrugBatch;
+import com.pharmacy.system.entity.InventoryCheck;
+import com.pharmacy.system.entity.InventoryCheckDetail;
 import lombok.Data;
 import org.apache.ibatis.annotations.Mapper;
 import com.pharmacy.system.entity.dto.DrugBatchDTO;
@@ -43,10 +45,10 @@ public interface DrugBatchMapper extends BaseMapper<DrugBatch> {
     int deductBatchStock(@Param("batchId") Long batchId,
                          @Param("quantity") Integer quantity,
                          @Param("oldVersion") Integer oldVersion);
-
+    int updateByPrimaryKeySelective(DrugBatch record);
     // 批量扣减批次库存
     void batchDeductStocks(@Param("list") List<BatchDeductParam> params);
-
+    int insertSelective(DrugBatch record);
     // 获取可用批次总库存
     Integer getTotalAvailableStock(@Param("drugId") Long drugId);
 

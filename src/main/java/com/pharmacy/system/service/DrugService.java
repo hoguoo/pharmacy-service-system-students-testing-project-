@@ -15,7 +15,8 @@ public interface DrugService extends IService<Drug> {
     Drug getDrugById(Long id);
     boolean checkDrugExists(Long id);
 
-    IPage<Drug> pageQuery(Page<Drug> page, String name, Byte drugType, Byte prescriptionType, String sort);
+    IPage<Drug> pageQuery(Page<Drug> page, String name, Byte drugType,
+                          Byte prescriptionType, Byte status, Integer isDeleted, String sort);
 
     @Transactional(rollbackFor = Exception.class)
     boolean updateStockById(Long id, Integer newStockQuantity,Long batchId,Long warehouseId);

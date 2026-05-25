@@ -168,4 +168,5 @@
         WHERE is_deleted = 0
         GROUP BY status
     </select>
+
 </mapper>

@@ -133,7 +133,7 @@ public class Drug implements Serializable {
     /**
      * 逻辑删除
      */
-    @TableLogic // MyBatis-Plus自动识别逻辑删除
+
     @TableField(value = "is_deleted")
     private Integer isDeleted; // 0=未删除，1=已删除（数据库需新增该字段）
     @Version  // 乐观锁，版本号字段
@@ -160,9 +160,5 @@ public class Drug implements Serializable {
 
     @TableField(value = "updated_by", fill = FieldFill.INSERT_UPDATE)
     private String updatedBy;
-
-
-
-
 
 }

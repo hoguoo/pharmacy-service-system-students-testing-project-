@@ -133,5 +133,6 @@ public class Prescription implements Serializable {
     private String dispensePharmacistName;
 
     private Long patientId;
+    @Version
     private Integer version;            // 版本号（乐观锁）
 }

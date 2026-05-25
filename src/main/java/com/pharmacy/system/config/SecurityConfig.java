@@ -75,7 +75,8 @@ public class SecurityConfig {
                                 "/api/sys-user/getAdmin",  // 测试接口
                                 "/api/sys-user/register",
                                 "/swagger-ui/**",
-                                "/v3/api-docs/**"
+                                "/v3/api-docs/**",
+                                "/error"
                         ).permitAll()
                         // 其他接口需要认证
                         .anyRequest().authenticated()

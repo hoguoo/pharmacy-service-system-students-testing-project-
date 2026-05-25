@@ -3,6 +3,7 @@ package com.pharmacy.system.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.pharmacy.system.entity.PrescriptionDetail;
 import com.pharmacy.system.entity.PurchaseOrderDetail;
+import com.pharmacy.system.entity.dto.DailyUsageDTO;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
@@ -41,4 +42,5 @@ public interface PurchaseOrderDetailMapper extends BaseMapper<PurchaseOrderDetai
     @Update("UPDATE purchase_order_detail SET received_quantity = #{receivedQuantity}, " +
             "update_time = NOW() WHERE id = #{id}")
     int updateReceivedQuantity(@Param("id") Long id, @Param("receivedQuantity") Integer receivedQuantity);
+
 }

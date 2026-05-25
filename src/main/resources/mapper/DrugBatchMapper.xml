@@ -24,7 +24,7 @@
         <result property="safetyStock" column="safety_stock" />
         <result property="remark" column="remark" />
         <result property="createTime" column="create_time" />
-        <result property="updateTime" column="update_time" />
+        <result property="updatedTime" column="updated_time" />
     </resultMap>
 
     <!-- 查询库存不足批次（库存小于安全库存）- 基础版本 -->
@@ -51,7 +51,7 @@
         w.warehouse_code as warehouse_code,
         db.remark,
         db.create_time,
-        db.updated_time as update_time
+        db.updated_time as updated_time
         FROM drug_batch db
         LEFT JOIN drug d ON db.drug_id = d.id AND d.is_deleted = 0
         LEFT JOIN warehouse w ON db.warehouse_id = w.id AND w.is_deleted = 0
@@ -90,7 +90,7 @@
         w.warehouse_code as warehouse_code,
         db.remark,
         db.create_time,
-        db.updated_time as update_time
+        db.updated_time as updated_time
         FROM drug_batch db
         LEFT JOIN drug d ON db.drug_id = d.id AND d.is_deleted = 0
         LEFT JOIN warehouse w ON db.warehouse_id = w.id AND w.is_deleted = 0  <!-- 注意：根据你的 Warehouse 表结构调整 -->
@@ -316,7 +316,7 @@
         UPDATE drug_batch
         SET stock_quantity = stock_quantity - #{quantity},
         version = version + 1,
-        update_time = NOW(),
+        updated_time = NOW(),
         status = CASE
         WHEN (stock_quantity - #{quantity}) &lt;= 0 THEN 2
         ELSE status
@@ -332,7 +332,7 @@
             UPDATE drug_batch
             SET stock_quantity = stock_quantity - #{item.quantity},
             version = version + 1,
-            update_time = NOW(),
+            updated_time = NOW(),
             status = CASE
             WHEN (stock_quantity - #{item.quantity}) &lt;= 0 THEN 2
             ELSE status
@@ -373,7 +373,7 @@
         batch_number, drug_id, warehouse_id, stock_quantity,
         manufacture_date, expiry_date, quantity, supplier,
         trace_code_prefix, status, purchase_price, remark,
-        is_deleted, version, create_time, update_time
+        is_deleted, version, create_time, updated_time
         )
         VALUES (
         #{batch.batchNumber}, #{batch.drugId}, #{batch.warehouseId}, #{batch.stockQuantity},
@@ -383,7 +383,7 @@
         )
         ON DUPLICATE KEY UPDATE
         stock_quantity = stock_quantity + #{batch.stockQuantity},
-        update_time = NOW(),
+        updated_time = NOW(),
         version = version + 1
     </insert>
 </mapper>

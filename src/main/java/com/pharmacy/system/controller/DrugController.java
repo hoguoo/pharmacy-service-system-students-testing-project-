@@ -31,42 +31,33 @@ public class DrugController {
     private DrugService drugService;
 
     // 新增药品接口
-    @Operation(summary = "新增药品（支持单个或批量）")
+    @Operation(summary = "新增药品")
     @PostMapping
     @PreAuthorize("hasRole('ADMIN') or hasRole('PHARMACIST') or hasRole('WAREHOUSE_MANAGER')")
-    public Result<?> addDrug(@RequestBody Object payload) {
-        log.info("【新增药品】接收请求");
+    public Result<Drug> addDrug(@RequestBody Drug drug) {
+        log.info("【新增药品】接收请求 - drugCode: {}, name: {}", drug.getDrugCode(), drug.getName());
+
+        // 基础参数校验
+        if (drug.getDrugType() == null) {
+            return Result.fail("药品类型drugType不能为空（1-西药，2-中药，3-中成药）");
+        }
+        if (drug.getUnitPrice() == null || drug.getUnitPrice().compareTo(BigDecimal.ZERO) < 0) {
+            return Result.fail("单价unitPrice必须 ≥ 0");
+        }
+        if (drug.getStockQuantity() == null || drug.getStockQuantity() < 0) {
+            return Result.fail("库存stockQuantity必须 ≥ 0");
+        }
+        if (drug.getPrescriptionType() == null) {
+            return Result.fail("处方类型prescriptionType不能为空（1-处方药，2-非处方药）");
+        }
 
         try {
-            if (payload instanceof Drug) {
-                Drug drug = (Drug) payload;
-                log.info("单个新增 - drugCode: {}, name: {}", drug.getDrugCode(), drug.getName());
-                // 基础参数校验（从原addDrug方法提取）
-                if (drug.getDrugType() == null) {
-                    return Result.fail("药品类型drugType不能为空（1-西药，2-中药，3-中成药）");
-                }
-                if (drug.getUnitPrice() == null || drug.getUnitPrice().compareTo(BigDecimal.ZERO) < 0) {
-                    return Result.fail("单价unitPrice必须 ≥ 0");
-                }
-                if (drug.getStockQuantity() == null || drug.getStockQuantity() < 0) {
-                    return Result.fail("库存stockQuantity必须 ≥ 0");
-                }
-                if (drug.getPrescriptionType() == null) {
-                    return Result.fail("处方类型prescriptionType不能为空（1-处方药，2-非处方药）");
-                }
-                boolean success = drugService.addDrug(drug);
-                return success ? Result.success(true) : Result.fail("新增药品失败");
-            } else if (payload instanceof List<?>) {
-                List<?> list = (List<?>) payload;
-                if (list.isEmpty() || !(list.get(0) instanceof Drug)) {
-                    return Result.fail("批量新增必须提供药品列表");
-                }
-                List<Drug> drugs = (List<Drug>) list;
-                log.info("批量新增 - 数量: {}", drugs.size());
-                boolean success = drugService.addDrugBatch(drugs);
-                return success ? Result.success(true) : Result.fail("批量新增药品失败");
+            boolean success = drugService.addDrug(drug);
+            if (success) {
+                // 返回保存后的 Drug 对象（此时 id 和 drugCode 已填充）
+                return Result.success(drug);
             }
-            return Result.fail("无效的请求数据格式");
+            return Result.fail("新增药品失败");
         } catch (BusinessException e) {
             log.warn("【新增药品】业务异常: {}", e.getMessage());
             return Result.fail(e.getMessage());
@@ -86,6 +77,8 @@ public class DrugController {
             @RequestParam(required = false) String name,
             @RequestParam(required = false) Byte drugType,
             @RequestParam(required = false) Byte prescriptionType,
+            @RequestParam(required = false) Byte status,        // 新增
+            @RequestParam(required = false) Integer isDeleted,
             @RequestParam(required = false, defaultValue = "createTime desc") String sort
     ) {
         log.info("【分页查询药品】接收请求 - pageNum: {}, pageSize: {}", pageNum, pageSize);
@@ -94,7 +87,7 @@ public class DrugController {
             String realName = (name == null || name.trim().isEmpty()) ? null : name.trim();
             Page<Drug> page = new Page<>(pageNum, pageSize);
 
-            IPage<Drug> drugPage = drugService.pageQuery(page, realName, drugType, prescriptionType, sort);
+            IPage<Drug> drugPage = drugService.pageQuery(page, realName, drugType, prescriptionType, status,isDeleted, sort);
 
             log.info("【分页查询药品】成功 - 总条数: {}", drugPage.getTotal());
             return Result.success(drugPage);

@@ -3,8 +3,10 @@ package com.pharmacy.system.controller;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.pharmacy.system.common.Result;
+import com.pharmacy.system.common.utils.SecurityUtil;
 import com.pharmacy.system.entity.Prescription;
 import com.pharmacy.system.entity.PrescriptionDetail;
+import com.pharmacy.system.entity.dto.PrescriptionReturnDTO;
 import com.pharmacy.system.service.PrescriptionService;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
@@ -363,5 +365,14 @@ public class PrescriptionController {
     public static class BatchUpdateStatusRequest {
         private List<Long> ids;
         private Integer status;
+    }
+    // com.pharmacy.system.controller.PrescriptionController.java
+    @PostMapping("/return")
+    @PreAuthorize("hasRole('ADMIN') or hasRole('PHARMACIST')")
+    public Result<?> returnPrescription(@RequestBody PrescriptionReturnDTO dto) {
+        Long operatorId = SecurityUtil.getCurrentUserId();
+        String operatorName = SecurityUtil.getCurrentUsername();
+        prescriptionService.processReturn(dto, operatorId, operatorName);
+        return Result.success("退药成功");
     }
 }

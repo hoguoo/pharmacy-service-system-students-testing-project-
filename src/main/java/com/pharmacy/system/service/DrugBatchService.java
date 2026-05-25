@@ -34,6 +34,8 @@ public interface DrugBatchService extends IService<DrugBatch> {
     boolean batchDamage(Long batchId, Integer damageQuantity, String reason);
     List<String> generateBatchTraceCodes(Long batchId);
     Map<String, Object> getBatchTraceInfoByTraceCode(String traceCode);
+    void recordInventoryMovement(DrugBatch batch, String movementType, Integer quantity,
+                                 String remark, String prescriptionNo, String transferNo, String reason);
     /**
      * 以批次数据为主刷新药品库存并生成预警
      * @param drugId 药品ID，如果为空则同步所有药品

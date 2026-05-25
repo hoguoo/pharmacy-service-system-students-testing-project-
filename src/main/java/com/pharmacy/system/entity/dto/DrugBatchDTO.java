@@ -25,7 +25,7 @@ public class DrugBatchDTO {
     private Integer status;               // 状态：1-在库，2-已出库，3-已报损
     private String statusDesc;            // 状态描述
     private LocalDateTime createTime;     // 创建时间
-    private LocalDateTime updateTime;     // 更新时间
+    private LocalDateTime updatedTime;     // 更新时间
     private Long warehouseId;             // 仓库ID
     private String warehouseName;         // 仓库名称
     private String warehouseCode;         // 仓库编码

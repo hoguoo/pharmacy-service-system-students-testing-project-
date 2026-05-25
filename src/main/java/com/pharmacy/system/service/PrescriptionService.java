@@ -6,6 +6,7 @@ import com.baomidou.mybatisplus.extension.service.IService;
 import com.pharmacy.system.entity.Prescription;
 import com.pharmacy.system.entity.PrescriptionDetail;
 import com.pharmacy.system.entity.dto.CreatePrescriptionDTO;
+import com.pharmacy.system.entity.dto.PrescriptionReturnDTO;
 import com.pharmacy.system.entity.vo.DailyPrescriptionCountVO;
 
 import java.math.BigDecimal;
@@ -74,4 +75,6 @@ public interface PrescriptionService extends IService<Prescription> {
      * @return 统计列表
      */
     List<DailyPrescriptionCountVO> getDailyPrescriptionCount(int days, List<Integer> statusList);
+    // com.pharmacy.system.service.PrescriptionService.java
+    void processReturn(PrescriptionReturnDTO dto, Long operatorId, String operatorName);
 }

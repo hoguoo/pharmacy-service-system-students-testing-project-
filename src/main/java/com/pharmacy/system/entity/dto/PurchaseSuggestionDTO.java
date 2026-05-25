@@ -17,5 +17,5 @@ public class PurchaseSuggestionDTO {
     private BigDecimal unitPrice;           // 采购单价（从药品信息带出，可修改）
     private Double predictedUsage;
     private Long warehouseId;
-
+    private String warehouseName;
 }

@@ -59,7 +59,9 @@ public class MyMetaObjectHandler implements MetaObjectHandler {
         String creator = getCreator(currentUserId, currentUsername);
         this.fillStrategy(metaObject, "createdBy", creator);
         this.fillStrategy(metaObject, "created_by", creator);
-
+        //设置状态和版本号
+        this.setFieldValByName("isDeleted", 0, metaObject);
+        this.setFieldValByName("version", 1, metaObject);
         //设置操作时间
         this.strictInsertFill(metaObject, "operationTime", LocalDateTime.class, LocalDateTime.now());
         // 设置更新者

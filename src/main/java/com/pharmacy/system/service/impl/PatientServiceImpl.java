@@ -5,11 +5,13 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.pharmacy.system.common.BusinessException;
+import com.pharmacy.system.common.utils.RetryHelper;
 import com.pharmacy.system.entity.Patient;
 import com.pharmacy.system.entity.query.PatientQuery;
 import com.pharmacy.system.mapper.PatientMapper;
 import com.pharmacy.system.service.PatientService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -65,6 +67,27 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
                 throw new BusinessException("手机号已存在");
             }
         }
-        return this.updateById(patient);
-    }
-}
+        // 使用乐观锁重试机制，最多重试3次
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            // 每次重试都重新获取最新数据，保证版本号正确
+            Patient latest = this.getById(patient.getId());
+            if (latest == null) {
+                throw new BusinessException("患者不存在");
+            }
+            // 将前端提交的修改覆盖到最新实体上（仅覆盖业务允许修改的字段）
+            latest.setName(patient.getName());
+            latest.setGender(patient.getGender());
+            latest.setAge(patient.getAge());
+            latest.setPhone(patient.getPhone());
+            latest.setIdCard(patient.getIdCard());
+            latest.setAllergyHistory(patient.getAllergyHistory());
+            latest.setMedicalHistory(patient.getMedicalHistory());
+            // 注意：createdTime、updatedTime、isDeleted 由框架自动维护，不应覆盖
+
+            boolean success = this.updateById(latest);
+            if (!success) {
+                throw new BusinessException("更新患者失败");
+            }
+            return true;
+        }, 3);
+    }}

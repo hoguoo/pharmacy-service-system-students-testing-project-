@@ -3,6 +3,7 @@ package com.pharmacy.system.entity;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableLogic;
+import com.baomidou.mybatisplus.annotation.Version;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 
@@ -41,4 +42,7 @@ public class DrugWarning implements Serializable  {
     private String processRemark;  // 处理备注
     @Schema(description = "仓库ID，NULL表示药品总库存预警")
     private Long warehouseId;
+
+    @Version
+    private Integer version;
 }

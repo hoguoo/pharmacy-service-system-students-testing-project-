@@ -49,7 +49,8 @@ public class Warehouse  implements Serializable  {
     private String phone;
     private String remark;
     private Integer currentQuantity;  // 新增：当前库存数量
-    private Integer availableCapacity; // 计算字段：可用容量
+    @TableField(updateStrategy = FieldStrategy.NEVER, insertStrategy = FieldStrategy.NEVER)
+    private Integer availableCapacity;
 
     @TableLogic
     @TableField(value = "is_deleted")
@@ -58,7 +59,10 @@ public class Warehouse  implements Serializable  {
     @TableField(value = "update_time", fill = FieldFill.INSERT_UPDATE)
     private LocalDateTime updateTime;
 
+    @TableField(value = "created_by", fill = FieldFill.INSERT)
     private String createdBy;
+
+    @TableField(value = "updated_by", fill = FieldFill.INSERT_UPDATE)
     private String updatedBy;
     // 关联信息
     @TableField(exist = false)
@@ -66,4 +70,6 @@ public class Warehouse  implements Serializable  {
 
     @TableField(exist = false)
     private List<WarehouseDrugStock> drugStocks;
+    @Version
+    private Integer version;
 }

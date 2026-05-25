@@ -227,4 +227,13 @@
             created_time =  #{createdTime}
         where   id = #{id}
     </update>
+    <select id="getDailyUsageBatch" resultType="com.pharmacy.system.entity.dto.DailyUsageDTO">
+        SELECT drug_id, DATE(created_time) AS date, SUM(quantity) AS quantity
+        FROM prescription_detail
+        WHERE drug_id IN
+        <foreach collection="drugIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+        AND created_time >= DATE_SUB(CURDATE(), INTERVAL #{days} DAY)
+        GROUP BY drug_id, DATE(created_time)
+        ORDER BY drug_id, date ASC
+    </select>
 </mapper>

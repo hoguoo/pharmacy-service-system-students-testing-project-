@@ -20,6 +20,8 @@ import lombok.Data;
 @TableName(value ="patient")
 @Data
 public class Patient {
+    @Version
+    private Integer version;
     /**
      * 患者ID
      */

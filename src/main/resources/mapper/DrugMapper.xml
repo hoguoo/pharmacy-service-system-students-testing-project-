@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.pharmacy.system.mapper.DrugMapper">
     <update id="batchUpdateStock">
         <foreach collection="list" item="item" index="index" open="(" close=")" separator=",">
@@ -89,6 +90,7 @@
         UPDATE drug
         SET
         is_deleted = 0,
+        status = 1,
         update_time = NOW()
         WHERE id = #{id}
         AND is_deleted = 1  <!-- 确保只恢复已删除的记录 -->

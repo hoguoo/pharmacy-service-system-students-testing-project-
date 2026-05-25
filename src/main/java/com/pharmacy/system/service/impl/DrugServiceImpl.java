@@ -7,21 +7,29 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.pharmacy.system.common.BusinessException;
 
+import com.pharmacy.system.common.utils.TransactionUtils;
 import com.pharmacy.system.entity.*;
 import com.pharmacy.system.entity.dto.DrugBatchDTO;
+import com.pharmacy.system.mapper.DrugBatchMapper;
 import com.pharmacy.system.mapper.DrugMapper;
 import com.pharmacy.system.mapper.DrugWarningMapper;
+import com.pharmacy.system.mapper.WarehouseDrugStockMapper;
 import com.pharmacy.system.service.DrugChangeLogService;
 import com.pharmacy.system.service.DrugService;
 import com.pharmacy.system.service.DrugWarningService;
+import com.pharmacy.system.service.WarningAsyncService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
-
+import com.pharmacy.system.entity.Drug;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 
 @Service
@@ -42,6 +50,13 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
 
     @Resource
     private DrugChangeLogService drugChangeLogService;
+    @Autowired
+    private WarehouseDrugStockMapper warehouseDrugStockMapper;
+    @Resource
+    private  DrugBatchMapper drugBatchMapper;
+    @Resource
+    private WarningAsyncService warningAsyncService;
+
     @Override
     public boolean isDrugCodeExists(String drugCode) {
         LambdaQueryWrapper<Drug> queryWrapper = new LambdaQueryWrapper<>();
@@ -67,112 +82,110 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public boolean updateStockById(Long id, Integer newStockQuantity, Long batchId,Long warehouseId) {
+    public boolean updateStockById(Long id, Integer newStockQuantity, Long batchId, Long warehouseId) {
         log.info("【更新库存开始】药品ID: {}, 新库存: {}, 批次ID: {}", id, newStockQuantity, batchId);
 
-        // 获取原有药品信息
         Drug drug = drugMapper.selectByIdIncludeDeleted(id);
-        if (drug == null  || drug.getIsDeleted() == 1) {
+        if (drug == null || drug.getIsDeleted() == 1) {
             throw new BusinessException(404, "药品ID=" + id + "不存在或已删除");
         }
 
-        Integer oldStockQuantity = drug.getStockQuantity() != null ? drug.getStockQuantity() : 0;
-        int movementQty = newStockQuantity - oldStockQuantity;
+        final Integer oldStockQuantity = drug.getStockQuantity() != null ? drug.getStockQuantity() : 0;
+        final int movementQty = newStockQuantity - oldStockQuantity;
 
-        // 如果库存没有变化，直接返回成功
         if (movementQty == 0) {
             log.info("【库存无变化】药品ID: {}, 库存保持不变: {}", id, oldStockQuantity);
             return true;
         }
-
-        // 业务逻辑校验：库存不能为负数
         if (newStockQuantity < 0) {
             throw new BusinessException(400, "药品ID=" + id + "库存不能为负数");
         }
-        Drug existDrug = getDrugById(id);
-        // 更新药品总库存
-        LambdaUpdateWrapper<Drug> updateWrapper = new LambdaUpdateWrapper<>();
-        updateWrapper.eq(Drug::getId, id)                // 条件：药品ID匹配
-                .eq(Drug::getIsDeleted, 0)           // 条件：未删除
-                .eq(Drug::getVersion, existDrug.getVersion()) // 乐观锁条件：版本号一致
-                .set(Drug::getStockQuantity, newStockQuantity)  // 更新库存
-                //.set(Drug::getUpdateTime, LocalDateTime.now())  // 更新时间
-                .set(Drug::getVersion, existDrug.getVersion() + 1);  // 更新版本号
 
-        boolean updateSuccess = drugMapper.update(null, updateWrapper) > 0;
+        // ========== 预警准备：计算操作前的仓库库存（如果有仓库ID） ==========
+        final int oldWarehouseStock;
+        if (warehouseId != null) {
+            oldWarehouseStock = drugBatchMapper.selectList(
+                    new LambdaQueryWrapper<DrugBatch>()
+                            .eq(DrugBatch::getDrugId, id)
+                            .eq(DrugBatch::getWarehouseId, warehouseId)
+                            .eq(DrugBatch::getIsDeleted, 0)
+                            .eq(DrugBatch::getStatus, 1)
+            ).stream().mapToInt(DrugBatch::getStockQuantity).sum();
+        } else {
+            oldWarehouseStock = 0;  // 无仓库时不使用，仅占位
+        }
+        // ===================================================================
 
-        if (!updateSuccess) {
-            throw new BusinessException(500, "更新库存失败");
+        // 乐观锁重试更新药品总库存（原逻辑保持）
+        int maxRetries = 3;
+        for (int attempt = 0; attempt < maxRetries; attempt++) {
+            Drug existDrug = getDrugById(id);
+            if (existDrug == null || existDrug.getIsDeleted() == 1) {
+                throw new BusinessException(404, "药品ID=" + id + "不存在或已删除");
+            }
+
+            LambdaUpdateWrapper<Drug> updateWrapper = new LambdaUpdateWrapper<>();
+            updateWrapper.eq(Drug::getId, id)
+                    .eq(Drug::getIsDeleted, 0)
+                    .eq(Drug::getVersion, existDrug.getVersion())
+                    .set(Drug::getStockQuantity, newStockQuantity)
+                    .set(Drug::getVersion, existDrug.getVersion() + 1);
+
+            boolean updateSuccess = drugMapper.update(null, updateWrapper) > 0;
+            if (!updateSuccess) {
+                Drug freshCheck = getDrugById(id);
+                if (freshCheck != null && !freshCheck.getVersion().equals(existDrug.getVersion())) {
+                    if (attempt == maxRetries - 1) {
+                        throw new BusinessException(500, "更新库存失败，版本冲突");
+                    }
+                    continue;
+                } else {
+                    throw new BusinessException(500, "更新库存失败");
+                }
+            }
+            break;
         }
 
-        // ========== 记录库存变动 ==========
+        // 记录库存变动（原逻辑保持）
         if (movementQty != 0) {
-            log.info("【记录库存变动】药品ID: {}, 变动量: {}", id, movementQty);
-
-            DrugBatch selectedBatch = null;
             String movementType = movementQty > 0 ? "IN" : "OUT";
             String reason = "手动调整库存";
             String remark = String.format("药品[%s]库存从 %d 调整到 %d，变动数量: %d",
                     drug.getName(), oldStockQuantity, newStockQuantity, movementQty);
 
-            // 确定要操作的批次
+            DrugBatch selectedBatch = null;
             if (batchId != null) {
-                // 使用指定的批次
                 selectedBatch = drugBatchService.getById(batchId);
-                if (selectedBatch == null) {
-                    throw new BusinessException(404, "批次ID=" + batchId + "不存在");
-                }
+                if (selectedBatch == null) throw new BusinessException(404, "批次ID=" + batchId + "不存在");
             } else if (movementQty < 0) {
-                // 如果是减少库存，调用DrugBatchService中的方法选择批次
-                DrugBatchDTO batchDTO = drugBatchService.selectAvailableBatchForDrug(id, warehouseId,Math.abs(movementQty));
-                if (batchDTO != null) {
-                    selectedBatch = convertDTOToBatch(batchDTO);
-                }
+                DrugBatchDTO batchDTO = drugBatchService.selectAvailableBatchForDrug(id, warehouseId, Math.abs(movementQty));
+                if (batchDTO != null) selectedBatch = convertDTOToBatch(batchDTO);
             } else {
-                // 增加库存时，使用当前批次（如果有）
                 if (drug.getCurrentBatchId() != null) {
                     selectedBatch = drugBatchService.getById(drug.getCurrentBatchId());
                 }
             }
 
-            // 记录库存变动
             if (selectedBatch != null) {
-                drugBatchService.recordInventoryMovement(
-                        selectedBatch,
-                        movementType,
-                        Math.abs(movementQty),
-                        remark,
-                        null,
-                        null,
-                        reason
-                );
-                log.info("【记录库存变动成功】药品ID: {}, 批次ID: {}, 变动量: {}", id, selectedBatch.getId(), movementQty);
+                drugBatchService.recordInventoryMovement(selectedBatch, movementType, Math.abs(movementQty), remark, null, null, reason);
             } else {
-                // 记录无批次的库存变动
-                log.warn("【无批次记录库存变动】药品ID: {}, 变动量: {}", id, movementQty);
                 drugBatchService.recordInventoryMovementWithoutBatch(drug, movementQty, oldStockQuantity, newStockQuantity);
             }
         }
-        // ========== 在最后添加预警检查 ==========
-        try {
-            // 重新获取最新的药品信息
-            Drug updatedDrug = drugMapper.selectByIdIncludeDeleted(id);
-            if (updatedDrug != null) {
-                // 检查库存预警
-                drugWarningService.checkInventoryWarning(updatedDrug, oldStockQuantity, newStockQuantity);
-                if (warehouseId != null) {
-                    drugWarningService.checkWarehouseLowStock(drug, warehouseId, oldStockQuantity, newStockQuantity);
-                }
-                // 检查批次过期预警
-                drugWarningService.checkBatchExpiryWarning(id);
 
-                log.info("【预警检查完成】药品ID: {}, 旧库存: {}, 新库存: {}",
-                        id, oldStockQuantity, newStockQuantity);
-            }
-        } catch (Exception e) {
-            // 预警检查失败不影响主业务，只记录日志
-            log.error("【预警检查异常】药品ID: {}, 错误: {}", id, e.getMessage());
-        }
+        // ========== 事务提交后异步预警（替换原有同步预警） ==========
+        TransactionUtils.afterCommit(() -> {
+            warningAsyncService.triggerAsync(
+                    id,
+                    oldStockQuantity,
+                    newStockQuantity,
+                    warehouseId,
+                    warehouseId != null ? oldWarehouseStock : null
+            );
+        });
+        // =============================================================
+
+        log.info("【更新库存完成】药品ID: {}, 新库存: {}", id, newStockQuantity);
         return true;
     }
 
@@ -205,7 +218,8 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
 
         // 5. 记录逻辑恢复变动日志
         if (restored) {
-            drugChangeLogService.logDrugRestoration(existDrug, "恢复逻辑删除的药品");
+            Drug afterRestore = this.getById(id);
+            drugChangeLogService.logDrugRestoration(afterRestore, "恢复逻辑删除的药品");
             log.info("【药品逻辑恢复成功】药品ID: {}, 药品名称: {}", id, existDrug.getName());
         }
 
@@ -228,8 +242,26 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
             }
         }
 
-        // 3. 执行更新
-        boolean updated = this.updateById(drug);
+        // 3. 执行更新（带重试）
+        boolean updated = false;
+        int maxRetries = 3;
+        for (int attempt = 0; attempt < maxRetries; attempt++) {
+            try {
+                // 每次重试前重新获取最新版本，保证乐观锁版本正确
+                Drug existDrug = getDrugById(drug.getId());
+                if (existDrug == null || existDrug.getIsDeleted() == 1) {
+                    throw new BusinessException(404, "药品ID=" + drug.getId() + "不存在或已删除");
+                }
+                drug.setVersion(existDrug.getVersion());
+                updated = this.updateById(drug);
+                break; // 更新成功，跳出循环
+            } catch (OptimisticLockingFailureException e) {
+                if (attempt == maxRetries - 1) {
+                    throw new BusinessException("药品信息已被他人修改，请刷新后重试");
+                }
+                // 版本冲突，继续重试
+            }
+        }
 
         // 4. 记录更新变动日志
         if (updated) {
@@ -285,16 +317,41 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
                 throw new BusinessException(400, "药品ID=" + request.getDrugId() + "库存不能为负数");
             }
 
-            // 4. 更新库存
-            LambdaUpdateWrapper<Drug> updateWrapper = new LambdaUpdateWrapper<>();
-            updateWrapper.eq(Drug::getId, request.getDrugId())
-                    .eq(Drug::getIsDeleted, 0)
-                    .eq(Drug::getVersion, request.getVersion())  // 添加版本号检查
-                    .set(Drug::getStockQuantity, request.getStockQuantity())
-                    .set(Drug::getVersion, request.getVersion() + 1);  // 版本号+1
-                    //.set(Drug::getUpdateTime, LocalDateTime.now());
+            // ========== 新增：乐观锁重试 ==========
+            boolean updateSuccess = false;
+            int maxRetries = 3;
+            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                // 每次重试前重新获取最新版本
+                Drug existDrug = getDrugById(request.getDrugId());
+                if (existDrug == null || existDrug.getIsDeleted() == 1) {
+                    throw new BusinessException(404, "药品ID=" + request.getDrugId() + "不存在或已删除");
+                }
 
-            boolean updateSuccess = drugMapper.update(null, updateWrapper) > 0;
+                LambdaUpdateWrapper<Drug> updateWrapper = new LambdaUpdateWrapper<>();
+                updateWrapper.eq(Drug::getId, request.getDrugId())
+                        .eq(Drug::getIsDeleted, 0)
+                        .eq(Drug::getVersion, existDrug.getVersion())   // 使用最新版本
+                        .set(Drug::getStockQuantity, request.getStockQuantity())
+                        .set(Drug::getVersion, existDrug.getVersion() + 1);
+                //.set(Drug::getUpdateTime, LocalDateTime.now());
+
+                updateSuccess = drugMapper.update(null, updateWrapper) > 0;
+                if (updateSuccess) {
+                    break; // 成功，跳出重试
+                }
+
+                // 检查是否版本冲突
+                Drug freshCheck = getDrugById(request.getDrugId());
+                if (freshCheck != null && !freshCheck.getVersion().equals(existDrug.getVersion())) {
+                    if (attempt == maxRetries - 1) {
+                        throw new BusinessException(400, "药品ID=" + request.getDrugId() + "库存更新失败，数据已被他人修改，请刷新后重试");
+                    }
+                    continue; // 重试
+                } else {
+                    throw new BusinessException(500, "药品ID=" + request.getDrugId() + "更新库存失败");
+                }
+            }
+            // ========== 重试结束 ==========
 
             // 5. 记录库存变动
             if (updateSuccess && movementQty != 0) {
@@ -347,36 +404,39 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean deleteById(Long id) {
+        // 1. 查出实体（带版本号）
         Drug existDrug = getDrugById(id);
-        if (existDrug == null ) {
+        if (existDrug == null) {
             throw new BusinessException(404, "药品ID=" + id + "不存在或已删除");
         }
 
-        // 检查库存
-        if (existDrug.getStockQuantity() != null && existDrug.getStockQuantity() > 0) {
-            throw new BusinessException(400, "药品ID=" + id + "仍有库存(" + existDrug.getStockQuantity() + ")，无法删除");
+        // 2. 业务校验：有库存不能删除,状态为在库时不能删除
+        if (existDrug.getStockQuantity() != null && existDrug.getStockQuantity() > 0
+                && existDrug.getStatus() != 0) {   // status = 1 才禁止删除
+            throw new BusinessException(400, "药品ID=" + id + "启用且有库存(" + existDrug.getStockQuantity() + ")，无法删除。请先停用或清空库存");
         }
 
-        // 逻辑删除药品
-        LambdaUpdateWrapper<Drug> drugWrapper = new LambdaUpdateWrapper<>();
-        drugWrapper.eq(Drug::getId, id)
-                .set(Drug::getIsDeleted, (byte) 1);
-                //.set(Drug::getUpdateTime, LocalDateTime.now());
-        boolean deleteDrugSuccess = drugMapper.update(null, drugWrapper) > 0;
+        // 3. 标记为逻辑删除
+        existDrug.setIsDeleted(1);
+        existDrug.setStatus((byte) 0);
+        // 4. 执行更新（乐观锁自动生效）
+        boolean deleteSuccess;
+        try {
+            deleteSuccess = this.updateById(existDrug);
+        } catch (OptimisticLockingFailureException e) {
+            throw new BusinessException("药品信息已被他人修改，删除失败，请刷新后重试");
+        }
 
-        // 关联删除预警记录
-        if (deleteDrugSuccess) {
+        // 5. 关联删除预警记录（这里仍用 LambdaUpdateWrapper，因为预警记录与药品版本无关）
+        if (deleteSuccess) {
             LambdaUpdateWrapper<DrugWarning> warningWrapper = new LambdaUpdateWrapper<>();
             warningWrapper.eq(DrugWarning::getDrugId, id)
                     .set(DrugWarning::getIsDeleted, (byte) 1);
             drugWarningMapper.update(null, warningWrapper);
-        }
-        // 记录逻辑删除变动日志
-        if (deleteDrugSuccess) {
-            // MyMetaObjectHandler会自动填充操作人信息
+            // 记录日志
             drugChangeLogService.logDrugLogicalDeletion(existDrug, "逻辑删除");
         }
-        return deleteDrugSuccess;
+        return deleteSuccess;
     }
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -395,8 +455,9 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
             log.warn("药品ID={} 已被逻辑删除，执行物理删除", id);
         }
         // 检查库存（物理删除也需要检查）
-        if (existDrug.getStockQuantity() != null && existDrug.getStockQuantity() > 0) {
-            throw new BusinessException(400, "药品ID=" + id + "仍有库存(" + existDrug.getStockQuantity() + ")，无法物理删除");
+        if (existDrug.getStockQuantity() != null && existDrug.getStockQuantity() > 0
+                && existDrug.getStatus() != 0) {
+            throw new BusinessException(400, "药品ID=" + id + "启用且有库存(" + existDrug.getStockQuantity() + ")，无法物理删除。请先停用或清空库存");
         }
 
         // 物理删除药品（直接从数据库删除）
@@ -413,11 +474,18 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
     }
 
     @Override
-    public IPage<Drug> pageQuery(Page<Drug> page, String name, Byte drugType, Byte prescriptionType, String sort) {
+    public IPage<Drug> pageQuery(Page<Drug> page, String name, Byte drugType, Byte prescriptionType,Byte status, Integer isDeleted, String sort) {
         LambdaQueryWrapper<Drug> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(Drug::getIsDeleted, 0)
-                .eq(Drug::getStatus, 1);
-
+        // 是否删除筛选：默认只查未删除(isDeleted=0)，如果传入了 isDeleted 则按参数查
+        if (isDeleted != null) {
+            wrapper.eq(Drug::getIsDeleted, isDeleted);
+        } else {
+            wrapper.eq(Drug::getIsDeleted, 0);
+        }
+        // 状态筛选：传入才过滤
+        if (status != null) {
+            wrapper.eq(Drug::getStatus, status);
+        }
         if (name != null && !name.isEmpty()) {
             wrapper.like(Drug::getName, name);
         }
@@ -456,6 +524,11 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean addDrug(Drug drug) {
+        // 自动生成药品编码
+
+        drug.setDrugCode(generateDrugCode());
+
+
         // 药品编码唯一性校验
         if (isDrugCodeExists(drug.getDrugCode())) {
             throw new BusinessException(400, "药品编码" + drug.getDrugCode() + "已存在，请更换编码");
@@ -484,6 +557,22 @@ public class DrugServiceImpl extends ServiceImpl<DrugMapper, Drug> implements Dr
         }
 
         return saved;
+    }
+    /**
+     * 生成唯一药品编码
+     * 格式：DRUG + yyyyMMddHHmmss + 3位随机数
+     * 示例：DRUG20260114153045123
+     */
+    private String generateDrugCode() {
+        String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
+        int random = (int)(Math.random() * 1000);
+        String code = "DRUG" + timestamp + String.format("%03d", random);
+        // 确保唯一性（极低概率冲突，可加循环重试）
+        while (isDrugCodeExists(code)) {
+            random = (int)(Math.random() * 1000);
+            code = "DRUG" + timestamp + String.format("%03d", random);
+        }
+        return code;
     }
     @Override
     public BigDecimal calculateTotalStockValue() {

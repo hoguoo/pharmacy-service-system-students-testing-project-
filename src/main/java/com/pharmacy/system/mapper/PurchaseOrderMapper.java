@@ -3,9 +3,11 @@ package com.pharmacy.system.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.pharmacy.system.entity.PurchaseOrder;
 import com.pharmacy.system.entity.PurchaseOrderDetail;
+import com.pharmacy.system.entity.dto.DailyUsageDTO;
 import com.pharmacy.system.entity.vo.DailyPurchaseOrderCountVO;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
 import java.util.List;
 import java.util.Map;
@@ -49,4 +51,12 @@ public interface PurchaseOrderMapper extends BaseMapper<PurchaseOrder> {
      * @return 包含 status 和 count 的 map 列表
      */
     List<Map<String, Object>> selectStatusCount();
+    // PurchaseOrderMapper.java
+    @Update("INSERT INTO order_seq (seq_key, current_value) VALUES (#{key}, 1) " +
+            "ON DUPLICATE KEY UPDATE current_value = LAST_INSERT_ID(current_value + 1)")
+    void incrementSeq(@Param("key") String key);
+
+    @Select("SELECT LAST_INSERT_ID()")
+    int getLastInsertId();
+
 }

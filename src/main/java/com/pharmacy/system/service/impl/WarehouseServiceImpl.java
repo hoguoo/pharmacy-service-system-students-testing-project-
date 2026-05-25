@@ -7,6 +7,8 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.pharmacy.system.common.BusinessException;
+import com.pharmacy.system.common.utils.RetryHelper;
+import com.pharmacy.system.common.utils.TransactionUtils;
 import com.pharmacy.system.entity.*;
 import com.pharmacy.system.entity.dto.DrugBatchDTO;
 import com.pharmacy.system.entity.dto.WarehouseStockUpdateRequest;
@@ -18,11 +20,14 @@ import com.pharmacy.system.mapper.*;
 import com.pharmacy.system.service.DrugBatchService;
 import com.pharmacy.system.service.DrugWarningService;
 import com.pharmacy.system.service.WarehouseService;
+import com.pharmacy.system.service.WarningAsyncService;
+import jakarta.annotation.Resource;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,6 +47,9 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
     private final DrugMapper drugMapper;
     private final DrugBatchMapper drugBatchMapper;
     private final DrugWarningService drugWarningService;
+
+    @Resource
+    private WarningAsyncService warningAsyncService;
 
     @Lazy
     @Autowired
@@ -82,49 +90,60 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean updateWarehouse(Warehouse warehouse) {
-        // 检查仓库编码是否重复（排除自身）
+        // 编码唯一性校验只进行一次（不因重试而反复校验）
         if (checkWarehouseCodeExists(warehouse.getWarehouseCode(), warehouse.getId())) {
             throw new BusinessException(400, "仓库编码已存在");
         }
-
-        // 检查仓库是否存在
-        Warehouse existing = this.getById(warehouse.getId());
-        if (existing == null) {
-            throw new BusinessException(404, "仓库不存在");
-        }
-
-        // 如果仓库正在使用中，不能停用
-        if (warehouse.getStatus() != null && warehouse.getStatus() == 3 && existing.getCurrentQuantity() > 0) {
-            throw new BusinessException(400, "仓库仍有库存，无法停用");
-        }
-
-        return this.updateById(warehouse);
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            Warehouse latest = this.getById(warehouse.getId());
+            if (latest == null) {
+                throw new BusinessException(404, "仓库不存在");
+            }
+            if (warehouse.getStatus() != null && warehouse.getStatus() == 3 && latest.getCurrentQuantity() > 0) {
+                throw new BusinessException(400, "仓库仍有库存，无法停用");
+            }
+            // 仅覆盖允许修改的字段
+            latest.setWarehouseName(warehouse.getWarehouseName());
+            latest.setWarehouseCode(warehouse.getWarehouseCode());
+            latest.setLocation(warehouse.getLocation());
+            latest.setManager(warehouse.getManager());
+            latest.setPhone(warehouse.getPhone());
+            latest.setStatus(warehouse.getStatus());
+            latest.setCapacity(warehouse.getCapacity());
+            latest.setRemark(warehouse.getRemark());
+            latest.setUpdateTime(LocalDateTime.now());
+            boolean success = this.updateById(latest);
+            if (!success) {
+                throw new OptimisticLockingFailureException("更新仓库失败");
+            }
+            return true;
+        }, 3);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean deleteWarehouse(Long id) {
-        Warehouse warehouse = this.getById(id);
-        if (warehouse == null) {
-            throw new BusinessException(404, "仓库不存在");
-        }
-
-        // 检查仓库是否有库存
-        if (warehouse.getCurrentQuantity() > 0) {
-            throw new BusinessException(400, "仓库仍有库存，无法删除");
-        }
-
-        // 检查是否有药品关联此仓库
-        LambdaQueryWrapper<WarehouseDrugStock> stockWrapper = new LambdaQueryWrapper<>();
-        stockWrapper.eq(WarehouseDrugStock::getWarehouseId, id);
-        Long stockCount = warehouseDrugStockMapper.selectCount(stockWrapper);
-        if (stockCount > 0) {
-            throw new BusinessException(400, "仓库仍有药品库存记录，无法删除");
-        }
-
-        // 逻辑删除
-        warehouse.setIsDeleted(1);
-        return this.updateById(warehouse);
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            Warehouse latest = this.getById(id);
+            if (latest == null) {
+                throw new BusinessException(404, "仓库不存在");
+            }
+            if (latest.getCurrentQuantity() > 0) {
+                throw new BusinessException(400, "仓库仍有库存，无法删除");
+            }
+            LambdaQueryWrapper<WarehouseDrugStock> stockWrapper = new LambdaQueryWrapper<>();
+            stockWrapper.eq(WarehouseDrugStock::getWarehouseId, id);
+            Long stockCount = warehouseDrugStockMapper.selectCount(stockWrapper);
+            if (stockCount > 0) {
+                throw new BusinessException(400, "仓库仍有药品库存记录，无法删除");
+            }
+            latest.setIsDeleted(1);
+            boolean success = this.updateById(latest);
+            if (!success) {
+                throw new OptimisticLockingFailureException("删除仓库失败");
+            }
+            return true;
+        }, 3);
     }
 
     @Override
@@ -195,13 +214,10 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
         if (request.getWarehouseId() == null || request.getDrugId() == null) {
             throw new BusinessException(400, "仓库ID和药品ID不能为空");
         }
-        // 验证仓库存在
         Warehouse warehouse = this.getById(request.getWarehouseId());
         if (warehouse == null || warehouse.getIsDeleted() == 1) {
             throw new BusinessException(404, "仓库不存在或已删除");
         }
-
-        // 验证药品存在
         Drug drug = drugMapper.selectById(request.getDrugId());
         if (drug == null || drug.getIsDeleted() == 1) {
             throw new BusinessException(404, "药品不存在或已删除");
@@ -210,25 +226,20 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
         // 获取或创建库存记录
         WarehouseDrugStock stock = warehouseDrugStockMapper.selectByWarehouseAndDrug(
                 request.getWarehouseId(), request.getDrugId());
-
         Integer oldQuantity = 0;
         if (stock == null) {
-            // 创建新记录
             stock = new WarehouseDrugStock();
             stock.setWarehouseId(request.getWarehouseId());
             stock.setDrugId(request.getDrugId());
             stock.setSafetyStock(drug.getSafetyStock() != null ? drug.getSafetyStock() : 0);
             stock.setStockValue(BigDecimal.ZERO);
             stock.setVersion(0);
-
-            // 插入新记录
             warehouseDrugStockMapper.insert(stock);
-            stock = warehouseDrugStockMapper.selectById(stock.getId()); // 重新获取以获取完整数据
+            stock = warehouseDrugStockMapper.selectById(stock.getId());
         } else {
             oldQuantity = stock.getStockQuantity();
         }
 
-        // 计算新数量
         Integer newQuantity;
         if (Boolean.TRUE.equals(request.getIsIncrement())) {
             newQuantity = stock.getStockQuantity() + request.getStockQuantity();
@@ -238,16 +249,11 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
         } else {
             newQuantity = request.getStockQuantity();
         }
-
-        // 检查最大库存限制
         if (stock.getMaxStock() != null && newQuantity > stock.getMaxStock()) {
             throw new BusinessException(400, "库存数量超过最大库存限制: " + stock.getMaxStock());
         }
 
-        // 计算数量变化
         Integer quantityChange = newQuantity - stock.getStockQuantity();
-
-        // 检查仓库容量
         if (quantityChange > 0) {
             int result = warehouseMapper.checkWarehouseCapacity(request.getWarehouseId(), quantityChange);
             if (result <= 0) {
@@ -255,30 +261,55 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
             }
         }
 
-        // 计算新的库存价值
         BigDecimal newStockValue = drug.getUnitPrice() != null ?
                 drug.getUnitPrice().multiply(BigDecimal.valueOf(newQuantity)) : BigDecimal.ZERO;
 
-        // 更新库存记录
-        int updateResult = warehouseDrugStockMapper.updateStockQuantity(
-                stock.getId(), newQuantity, stock.getVersion(), stock.getVersion() + 1);
-
-        if (updateResult == 0) {
-            throw new BusinessException(400, "库存更新失败，可能已被其他用户修改");
+        // ========== 乐观锁重试更新库存数量 ==========
+        int maxRetries = 3;
+        for (int attempt = 0; attempt < maxRetries; attempt++) {
+            // 重新获取最新版本
+            WarehouseDrugStock latestStock = warehouseDrugStockMapper.selectById(stock.getId());
+            if (latestStock == null) {
+                throw new BusinessException(500, "库存记录不存在");
+            }
+            Integer latestVersion = latestStock.getVersion();
+            int updateResult = warehouseDrugStockMapper.updateStockQuantity(
+                    stock.getId(), newQuantity, latestVersion, latestVersion + 1);
+            if (updateResult > 0) {
+                stock = latestStock; // 更新引用
+                break;
+            }
+            // 版本冲突重试
+            if (attempt == maxRetries - 1) {
+                throw new BusinessException(400, "库存更新失败，可能已被其他用户修改");
+            }
         }
+        // ===========================================
 
-        // 更新仓库当前库存数量
+        // 更新仓库当前库存数量（原子操作）
         if (quantityChange != 0) {
             warehouseMapper.updateCurrentQuantity(request.getWarehouseId(), quantityChange);
         }
 
-        // 更新库存价值
-        stock.setStockValue(newStockValue);
-        warehouseDrugStockMapper.updateById(stock);
+        // 更新库存价值（带乐观锁，失败则回滚事务，前面数量更新也会回滚）
+        int valueUpdated = 0;
+        for (int attempt = 0; attempt < maxRetries; attempt++) {
+            WarehouseDrugStock latestStock = warehouseDrugStockMapper.selectById(stock.getId());
+            if (latestStock == null) break;
+            LambdaUpdateWrapper<WarehouseDrugStock> valueWrapper = new LambdaUpdateWrapper<>();
+            valueWrapper.eq(WarehouseDrugStock::getId, stock.getId())
+                    .eq(WarehouseDrugStock::getVersion, latestStock.getVersion())
+                    .set(WarehouseDrugStock::getStockValue, newStockValue)
+                    .set(WarehouseDrugStock::getVersion, latestStock.getVersion() + 1);
+            valueUpdated = warehouseDrugStockMapper.update(null, valueWrapper);
+            if (valueUpdated > 0) break;
+            if (attempt == maxRetries - 1) {
+                throw new BusinessException(400, "更新库存价值失败，可能已被其他用户修改");
+            }
+        }
 
         log.info("仓库库存更新成功，仓库ID: {}, 药品ID: {}, 旧数量: {}, 新数量: {}",
                 request.getWarehouseId(), request.getDrugId(), oldQuantity, newQuantity);
-
         return true;
     }
 
@@ -500,26 +531,21 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean executeTransfer(Long transferId) {
-        WarehouseTransfer transfer = warehouseTransferMapper.selectById(transferId);
-        if (transfer == null || transfer.getIsDeleted() == 1) {
-            throw new BusinessException(404, "调配记录不存在或已删除");
-        }
-
-        if (transfer.getTransferStatus() != 1) {
-            throw new BusinessException(400, "只有待执行的调配单可以执行");
-        }
-
-        // 更新状态为执行中
-        int updateResult = warehouseTransferMapper.updateTransferStatus(
-                transferId, (byte) 1, (byte) 2);
-
-        if (updateResult == 0) {
-            throw new BusinessException(400, "更新调配状态失败");
-        }
-
-        log.info("开始执行仓库调配，调配单号: {}", transfer.getTransferNo());
-
-        return true;
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            WarehouseTransfer latest = warehouseTransferMapper.selectById(transferId);
+            if (latest == null || latest.getIsDeleted() == 1) {
+                throw new BusinessException(404, "调配记录不存在或已删除");
+            }
+            if (latest.getTransferStatus() != 1) {
+                throw new BusinessException(400, "只有待执行的调配单可以执行");
+            }
+            int updateResult = warehouseTransferMapper.updateTransferStatus(transferId, (byte) 1, (byte) 2);
+            if (updateResult == 0) {
+                throw new OptimisticLockingFailureException("更新调配状态失败");
+            }
+            log.info("开始执行仓库调配，调配单号: {}", latest.getTransferNo());
+            return true;
+        }, 3);
     }
 
 
@@ -535,69 +561,107 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
         }
 
         try {
-            // 1. 获取药品信息
             Drug drug = drugMapper.selectById(transfer.getDrugId());
-            if (drug == null) {
-                throw new BusinessException(404, "药品不存在");
-            }
+            if (drug == null) throw new BusinessException(404, "药品不存在");
 
-            // ========== 2. 获取源仓库有效批次（按效期升序） ==========
+            // ========== 预警准备：计算操作前库存（基于批次汇总） ==========
+            final int oldTotalStock = drug.getStockQuantity();
+            final int newTotalStock = oldTotalStock;   // 调配不改变总库存
+
+            final int oldSourceStock = drugBatchMapper.selectList(
+                    new LambdaQueryWrapper<DrugBatch>()
+                            .eq(DrugBatch::getDrugId, transfer.getDrugId())
+                            .eq(DrugBatch::getWarehouseId, transfer.getSourceWarehouseId())
+                            .eq(DrugBatch::getIsDeleted, 0)
+                            .eq(DrugBatch::getStatus, 1)
+            ).stream().mapToInt(DrugBatch::getStockQuantity).sum();
+
+            final int oldTargetStock = drugBatchMapper.selectList(
+                    new LambdaQueryWrapper<DrugBatch>()
+                            .eq(DrugBatch::getDrugId, transfer.getDrugId())
+                            .eq(DrugBatch::getWarehouseId, transfer.getTargetWarehouseId())
+                            .eq(DrugBatch::getIsDeleted, 0)
+                            .eq(DrugBatch::getStatus, 1)
+            ).stream().mapToInt(DrugBatch::getStockQuantity).sum();
+            // ============================================================
+
+            // 查询源仓库可用批次（按效期升序）
             LambdaQueryWrapper<DrugBatch> batchWrapper = new LambdaQueryWrapper<>();
             batchWrapper.eq(DrugBatch::getDrugId, transfer.getDrugId())
                     .eq(DrugBatch::getWarehouseId, transfer.getSourceWarehouseId())
                     .eq(DrugBatch::getIsDeleted, 0)
-                    .eq(DrugBatch::getStatus, 1)      // 在库状态
+                    .eq(DrugBatch::getStatus, 1)
                     .gt(DrugBatch::getStockQuantity, 0)
-                    .orderByAsc(DrugBatch::getExpiryDate); // 近效期优先
+                    .orderByAsc(DrugBatch::getExpiryDate);
             List<DrugBatch> batches = drugBatchMapper.selectList(batchWrapper);
-            if (batches.isEmpty()) {
-                throw new BusinessException(400, "源仓库没有可用批次");
-            }
+            if (batches.isEmpty()) throw new BusinessException(400, "源仓库没有可用批次");
 
-            // 3. 验证总库存是否足够（考虑锁定数量，但锁定已在创建时完成，此处二次确认）
             int totalStock = batches.stream().mapToInt(DrugBatch::getStockQuantity).sum();
             if (totalStock < transfer.getTransferQuantity()) {
                 throw new BusinessException(400, String.format("批次总库存不足，需要%d，总库存%d",
                         transfer.getTransferQuantity(), totalStock));
             }
 
-            // ========== 4. 依次扣减源批次库存，并记录每个批次的扣减数量 ==========
             int remaining = transfer.getTransferQuantity();
-            Map<Long, Integer> sourceDeductMap = new LinkedHashMap<>(); // 源批次ID -> 扣减数量
-            List<DrugBatch> deductedBatches = new ArrayList<>();       // 扣减过的批次对象
+            Map<Long, Integer> sourceDeductMap = new LinkedHashMap<>();
+            List<DrugBatch> deductedBatches = new ArrayList<>();
             String transferNo = transfer.getTransferNo();
 
+            // ========== 源仓库扣减：直接更新 drug_batch 表 ==========
             for (DrugBatch batch : batches) {
                 if (remaining <= 0) break;
                 int deduct = Math.min(remaining, batch.getStockQuantity());
-                // 调用 updateBatchStock 扣减源批次（使用乐观锁，并发安全）
-                boolean success = drugBatchService.updateBatchStock(
-                        batch.getId(),
-                        -deduct,
-                        null,
-                        transferNo,
-                        "仓库调配出库（多批次）"
-                );
+                int newStock = batch.getStockQuantity() - deduct;
+
+                // 构建更新对象（乐观锁）
+                DrugBatch update = new DrugBatch();
+                update.setId(batch.getId());
+                update.setStockQuantity(newStock);
+                update.setVersion(batch.getVersion());
+                if (newStock == 0) {
+                    update.setStatus((byte) 2); // 已出库
+                }
+
+                boolean success = drugBatchMapper.updateById(update) > 0;
                 if (!success) {
-                    // 扣减失败，回滚已扣减的批次
+                    // 回滚已扣减的批次（直接更新，恢复原库存和状态）
                     for (Map.Entry<Long, Integer> entry : sourceDeductMap.entrySet()) {
-                        drugBatchService.updateBatchStock(entry.getKey(), entry.getValue(), null, transferNo, "回滚");
+                        DrugBatch rollbackBatch = drugBatchMapper.selectById(entry.getKey());
+                        if (rollbackBatch != null) {
+                            DrugBatch rollback = new DrugBatch();
+                            rollback.setId(rollbackBatch.getId());
+                            rollback.setStockQuantity(rollbackBatch.getStockQuantity() + entry.getValue());
+                            rollback.setStatus((byte) 1);
+                            drugBatchMapper.updateById(rollback);
+                        }
                     }
                     throw new BusinessException(400, "批次扣减失败，请重试");
                 }
+
+                // 记录库存变动流水（原 updateBatchStock 内部逻辑，这里显式补充）
+                // 参数说明：批次对象，变动类型，变动数量绝对值，备注，处方号，调配号，原因
+                drugBatchService.recordInventoryMovement(batch, "OUT", deduct,
+                        "调配出库（多批次）", null, transferNo, "仓库调配出库");
+
                 sourceDeductMap.put(batch.getId(), deduct);
                 deductedBatches.add(batch);
                 remaining -= deduct;
             }
             if (remaining > 0) {
-                // 理论不会发生，回滚
                 for (Map.Entry<Long, Integer> entry : sourceDeductMap.entrySet()) {
-                    drugBatchService.updateBatchStock(entry.getKey(), entry.getValue(), null, transferNo, "回滚");
+                    DrugBatch rollbackBatch = drugBatchMapper.selectById(entry.getKey());
+                    if (rollbackBatch != null) {
+                        DrugBatch rollback = new DrugBatch();
+                        rollback.setId(rollbackBatch.getId());
+                        rollback.setStockQuantity(rollbackBatch.getStockQuantity() + entry.getValue());
+                        rollback.setStatus((byte) 1);
+                        drugBatchMapper.updateById(rollback);
+                    }
                 }
                 throw new BusinessException(400, "批次库存不足，无法完成调配");
             }
 
-// ========== 5. 处理目标仓库：为每个源批次创建或增加对应批次 ==========
+            // ========== 目标仓库创建批次（保持不变） ==========
             for (DrugBatch sourceBatch : deductedBatches) {
                 int deductQty = sourceDeductMap.get(sourceBatch.getId());
                 DrugBatch newBatch = new DrugBatch();
@@ -607,71 +671,86 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
                 newBatch.setStockQuantity(deductQty);
                 int affected = drugBatchMapper.insertOrUpdate(newBatch);
                 if (affected == 0) {
-                    // 失败回滚
+                    // 回滚已扣减批次
                     for (Map.Entry<Long, Integer> entry : sourceDeductMap.entrySet()) {
-                        drugBatchService.updateBatchStock(entry.getKey(), entry.getValue(), null, transferNo, "回滚");
+                        DrugBatch rollbackBatch = drugBatchMapper.selectById(entry.getKey());
+                        if (rollbackBatch != null) {
+                            DrugBatch rollback = new DrugBatch();
+                            rollback.setId(rollbackBatch.getId());
+                            rollback.setStockQuantity(rollbackBatch.getStockQuantity() + entry.getValue());
+                            rollback.setStatus((byte) 1);
+                            drugBatchMapper.updateById(rollback);
+                        }
                     }
                     throw new BusinessException(400, "目标仓库批次处理失败");
                 }
             }
-// ========== 目标仓库库存变动后的预警检查 ==========
-            try {
-                // 计算目标仓库该药品的总库存（所有批次之和）
-                LambdaQueryWrapper<DrugBatch> targetBatchWrapper = new LambdaQueryWrapper<>();
-                targetBatchWrapper.eq(DrugBatch::getDrugId, transfer.getDrugId())
-                        .eq(DrugBatch::getWarehouseId, transfer.getTargetWarehouseId())
-                        .eq(DrugBatch::getIsDeleted, 0);
-                List<DrugBatch> targetBatches = drugBatchMapper.selectList(targetBatchWrapper);
-                int newTargetStock = targetBatches.stream().mapToInt(DrugBatch::getStockQuantity).sum();
-                int oldTargetStock = newTargetStock - transfer.getTransferQuantity(); // 调配前的目标仓库库存
-                Drug updatedDrug = drugMapper.selectById(transfer.getDrugId());
-                if (updatedDrug != null) {
-                    drugWarningService.checkWarehouseLowStock(updatedDrug, transfer.getTargetWarehouseId(), oldTargetStock, newTargetStock);
-                }
-            } catch (Exception e) {
-                log.error("目标仓库库存预警检查失败，调配单号: {}", transfer.getTransferNo(), e);
-            }
-            // ========== 6. 释放源仓库的锁定并扣减实际库存（原子操作） ==========
+
+            // ========== 释放仓库锁定库存（原逻辑，不再冲突） ==========
             int released = warehouseDrugStockMapper.completeTransferStock(
-                    transfer.getSourceWarehouseId(),
-                    transfer.getDrugId(),
-                    transfer.getTransferQuantity()
-            );
+                    transfer.getSourceWarehouseId(), transfer.getDrugId(), transfer.getTransferQuantity());
             if (released == 0) {
-                // 释放失败，回滚批次操作
                 for (Map.Entry<Long, Integer> entry : sourceDeductMap.entrySet()) {
-                    drugBatchService.updateBatchStock(entry.getKey(), entry.getValue(), null, transferNo, "回滚");
+                    DrugBatch rollbackBatch = drugBatchMapper.selectById(entry.getKey());
+                    if (rollbackBatch != null) {
+                        DrugBatch rollback = new DrugBatch();
+                        rollback.setId(rollbackBatch.getId());
+                        rollback.setStockQuantity(rollbackBatch.getStockQuantity() + entry.getValue());
+                        rollback.setStatus((byte) 1);
+                        drugBatchMapper.updateById(rollback);
+                    }
                 }
                 throw new BusinessException(400, "释放仓库库存锁定失败，请重试");
             }
-
-            // ========== 7. 更新调配单状态 ==========
-            int updateResult = warehouseTransferMapper.updateTransferStatus(transferId, (byte) 2, (byte) 3);
-            if (updateResult == 0) {
-                throw new BusinessException(400, "更新调配状态失败");
-            }
-
-            // ========== 8. 预警检查（保持原有逻辑） ==========
             try {
-                Drug updatedDrug = drugMapper.selectById(transfer.getDrugId());
-                if (updatedDrug != null) {
-                    drugWarningService.checkInventoryWarning(updatedDrug, updatedDrug.getStockQuantity(), updatedDrug.getStockQuantity());
-                    drugWarningService.checkBatchExpiryWarning(transfer.getDrugId());
-                    drugWarningService.checkWarehouseCapacityWarning();
-                    drugWarningService.checkAndCreateConsistencyWarning(transfer.getDrugId());
-                    drugWarningService.recheckWarnings(transfer.getDrugId());
-                }
+                adjustStockFromBatchChange(
+                        transfer.getTargetWarehouseId(),
+                        transfer.getDrugId(),
+                        null,
+                        transfer.getTransferQuantity()
+                );
+                log.info("目标仓库库存同步成功，仓库ID: {}, 药品ID: {}, 数量: {}",
+                        transfer.getTargetWarehouseId(), transfer.getDrugId(), transfer.getTransferQuantity());
             } catch (Exception e) {
-                log.error("调配后预警检查失败，调配单号: {}, 错误: {}", transfer.getTransferNo(), e.getMessage());
+                log.error("目标仓库库存同步失败，调配单号: {}", transfer.getTransferNo(), e);
+                // 根据业务决定是否回滚，这里选择记录日志并继续
             }
 
-            log.info("完成仓库调配（多批次），调配单号: {}, 使用批次数量: {}", transfer.getTransferNo(), sourceDeductMap.size());
-            return true;
+            // ========== 更新调配单状态（乐观锁重试） ==========
+            int maxRetries = 3;
+            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                WarehouseTransfer latest = warehouseTransferMapper.selectById(transferId);
+                if (latest == null || latest.getIsDeleted() == 1) {
+                    throw new BusinessException(404, "调配记录不存在");
+                }
+                if (latest.getTransferStatus() != 2) {
+                    throw new BusinessException(400, "调配状态异常");
+                }
+                latest.setTransferStatus((byte) 3);
+                try {
+                    if (warehouseTransferMapper.updateById(latest) > 0) break;
+                } catch (OptimisticLockingFailureException e) {
+                    if (attempt == maxRetries - 1) throw new BusinessException("状态更新失败，请重试");
+                    continue;
+                }
+                if (attempt == maxRetries - 1) throw new BusinessException("状态更新失败");
+            }
 
+            // ========== 事务提交后统一异步预警 ==========
+            TransactionUtils.afterCommit(() -> {
+                warningAsyncService.triggerAsyncForTransfer(
+                        transfer.getDrugId(),
+                        oldTotalStock, newTotalStock,
+                        transfer.getSourceWarehouseId(), oldSourceStock,
+                        transfer.getTargetWarehouseId(), oldTargetStock
+                );
+            });
+
+            log.info("完成仓库调配，单号: {}", transfer.getTransferNo());
+            return true;
         } catch (Exception e) {
-            // 发生异常，将状态回退到待执行
             warehouseTransferMapper.updateTransferStatus(transferId, (byte) 2, (byte) 1);
-            log.error("调配完成失败，调配单号: {}, 错误: {}", transfer.getTransferNo(), e.getMessage());
+            log.error("调配完成失败，单号: {}", transfer.getTransferNo(), e);
             throw e;
         }
     }
@@ -679,41 +758,35 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean cancelTransfer(Long transferId, String reason) {
-        WarehouseTransfer transfer = warehouseTransferMapper.selectById(transferId);
-        if (transfer == null || transfer.getIsDeleted() == 1) {
-            throw new BusinessException(404, "调配记录不存在或已删除");
-        }
-
-        // 只有待执行和执行中的调配单可以取消
-        if (transfer.getTransferStatus() != 1 && transfer.getTransferStatus() != 2) {
-            throw new BusinessException(400, "只有待执行和执行中的调配单可以取消");
-        }
-        // 释放锁定
-        int unlocked = warehouseDrugStockMapper.unlockStock(
-                transfer.getSourceWarehouseId(), transfer.getDrugId(), transfer.getTransferQuantity());
-        if (unlocked == 0) {
-            log.warn("释放锁定失败，调配单号: {}, 可能锁定已被释放", transfer.getTransferNo());
-            // 这里不抛出异常，因为取消操作本身应该继续执行
-        }
-        // 更新状态为已取消
-        int updateResult = warehouseTransferMapper.updateTransferStatus(
-                transferId, transfer.getTransferStatus(), (byte) 4);
-
-        if (updateResult == 0) {
-            throw new BusinessException(400, "取消调配失败");
-        }
-
-        // 更新备注
-        String newReason = (transfer.getTransferReason() != null ? transfer.getTransferReason() + "，" : "") +
-                "取消原因：" + reason;
-        LambdaUpdateWrapper<WarehouseTransfer> updateWrapper = new LambdaUpdateWrapper<>();
-        updateWrapper.eq(WarehouseTransfer::getId, transferId)
-                .set(WarehouseTransfer::getTransferReason, newReason)
-                .set(WarehouseTransfer::getUpdateTime, LocalDateTime.now());
-        warehouseTransferMapper.update(null, updateWrapper);
-
-        log.info("取消仓库调配，调配单号: {}, 原因: {}", transfer.getTransferNo(), reason);
-        return true;
+        return RetryHelper.retryOnOptimisticLock(() -> {
+            WarehouseTransfer latest = warehouseTransferMapper.selectById(transferId);
+            if (latest == null || latest.getIsDeleted() == 1) {
+                throw new BusinessException(404, "调配记录不存在或已删除");
+            }
+            if (latest.getTransferStatus() != 1 && latest.getTransferStatus() != 2) {
+                throw new BusinessException(400, "只有待执行和执行中的调配单可以取消");
+            }
+            // 释放锁定
+            int unlocked = warehouseDrugStockMapper.unlockStock(
+                    latest.getSourceWarehouseId(), latest.getDrugId(), latest.getTransferQuantity());
+            if (unlocked == 0) {
+                log.warn("释放锁定失败，调配单号: {}, 可能锁定已被释放", latest.getTransferNo());
+                // 根据业务需要决定是否抛出异常，这里保持原逻辑，仅记录日志
+            }
+            latest.setTransferStatus((byte) 4);
+            if (warehouseTransferMapper.updateById(latest) == 0) {
+                throw new OptimisticLockingFailureException("取消失败");
+            }
+            // 更新备注
+            String newReason = (latest.getTransferReason() != null ? latest.getTransferReason() + "，" : "") +
+                    "取消原因：" + reason;
+            latest.setTransferReason(newReason);
+            if (warehouseTransferMapper.updateById(latest) == 0) {
+                throw new OptimisticLockingFailureException("取消备注更新失败");
+            }
+            log.info("取消仓库调配，调配单号: {}, 原因: {}", latest.getTransferNo(), reason);
+            return true;
+        }, 3);
     }
 
     @Override
@@ -797,6 +870,41 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
             int updatedCount = warehouseMapper.updateWarehouseTotalStock();
             log.info("【刷新仓库总库存】更新了 {} 个仓库的总库存", updatedCount);
 
+            // ========== 新增：刷新后触发仓库级预警检查 ==========
+            try {
+                if (drugId != null) {
+                    // 刷新单个药品的库存预警
+                    WarehouseDrugStock stock = warehouseDrugStockMapper.selectOne(
+                            new LambdaQueryWrapper<WarehouseDrugStock>()
+                                    .eq(WarehouseDrugStock::getWarehouseId, warehouseId)
+                                    .eq(WarehouseDrugStock::getDrugId, drugId)
+                    );
+                    if (stock != null) {
+                        Drug drug = drugMapper.selectById(drugId);
+                        if (drug != null) {
+                            Integer currentStock = stock.getStockQuantity();
+                            // 传入新旧库存相同，触发“持续低于”逻辑（如果低于安全库存则生成预警，否则解除预警）
+                            drugWarningService.checkWarehouseLowStock(drug, warehouseId, currentStock, currentStock);
+                        }
+                    }
+                } else {
+                    // 刷新所有药品时，查询该仓库所有库存记录
+                    List<WarehouseDrugStock> stocks = warehouseDrugStockMapper.selectList(
+                            new LambdaQueryWrapper<WarehouseDrugStock>()
+                                    .eq(WarehouseDrugStock::getWarehouseId, warehouseId)
+                    );
+                    for (WarehouseDrugStock stock : stocks) {
+                        Drug drug = drugMapper.selectById(stock.getDrugId());
+                        if (drug != null) {
+                            Integer currentStock = stock.getStockQuantity();
+                            drugWarningService.checkWarehouseLowStock(drug, warehouseId, currentStock, currentStock);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log.error("刷新后仓库级预警检查失败，仓库ID: {}, 药品ID: {}", warehouseId, drugId, e);
+            }
+// ================================================
             log.info("【刷新完成】仓库ID: {}, 药品ID: {}", warehouseId, drugId);
         } catch (Exception e) {
             log.error("【刷新失败】仓库ID: {}, 药品ID: {}, 错误: {}", warehouseId, drugId, e.getMessage(), e);
@@ -806,59 +914,56 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean updateTransfer(Long transferId, WarehouseTransferUpdateRequest request) {
-        // 1. 查询原调配单
         WarehouseTransfer transfer = warehouseTransferMapper.selectById(transferId);
         if (transfer == null || transfer.getIsDeleted() == 1) {
             throw new BusinessException(404, "调配单不存在");
         }
-
-        // 2. 状态检查：只有待执行(1)的调配单可以编辑
         if (transfer.getTransferStatus() != 1) {
             throw new BusinessException(400, "只有待执行的调配单可以编辑");
         }
-
-        // 3. 验证目标仓库是否存在且可用
         Warehouse targetWarehouse = this.getById(request.getTargetWarehouseId());
         if (targetWarehouse == null || targetWarehouse.getIsDeleted() == 1) {
             throw new BusinessException(404, "目标仓库不存在");
         }
-
-// 4. 验证源仓库库存（排除当前调配单已锁定的数量）
         WarehouseDrugStock sourceStock = warehouseDrugStockMapper.selectByWarehouseAndDrug(
                 transfer.getSourceWarehouseId(), transfer.getDrugId());
         if (sourceStock == null) {
             throw new BusinessException(400, "源仓库库存记录不存在");
         }
-
-        Integer oldTransferQuantity = transfer.getTransferQuantity(); // 原调配单已锁定的数量
-        int needExtra = request.getTransferQuantity() - oldTransferQuantity; // 额外需要的库存
-
+        Integer oldTransferQuantity = transfer.getTransferQuantity();
+        int needExtra = request.getTransferQuantity() - oldTransferQuantity;
         if (needExtra > 0) {
-            // 计算可用库存（总库存 - 已锁定数量 + 当前调配单已占用的锁定数量）
             int availableStock = sourceStock.getStockQuantity() - (sourceStock.getLockedQuantity() - oldTransferQuantity);
             if (availableStock < needExtra) {
                 throw new BusinessException(400, "源仓库库存不足，当前可用库存: " + availableStock + "，额外需要: " + needExtra);
             }
         }
-
-        // 5. 验证目标仓库容量是否足够
         if (!checkCapacity(request.getTargetWarehouseId(), request.getTransferQuantity())) {
             throw new BusinessException(400, "目标仓库容量不足");
         }
 
-        // 6. 更新调配单
-        LambdaUpdateWrapper<WarehouseTransfer> updateWrapper = new LambdaUpdateWrapper<>();
-        updateWrapper.eq(WarehouseTransfer::getId, transferId)
-                .set(WarehouseTransfer::getTargetWarehouseId, request.getTargetWarehouseId())
-                .set(WarehouseTransfer::getTransferQuantity, request.getTransferQuantity())
-                .set(WarehouseTransfer::getTransferReason, request.getTransferReason())
-                .set(WarehouseTransfer::getUpdateTime, LocalDateTime.now());
-
-        int updated = warehouseTransferMapper.update(null, updateWrapper);
-        if (updated == 0) {
-            throw new BusinessException(500, "更新调配单失败");
+        // ========== 乐观锁重试更新调配单 ==========
+        int maxRetries = 3;
+        for (int attempt = 0; attempt < maxRetries; attempt++) {
+            WarehouseTransfer latest = warehouseTransferMapper.selectById(transferId);
+            if (latest == null || latest.getIsDeleted() == 1) {
+                throw new BusinessException(404, "调配单不存在");
+            }
+            LambdaUpdateWrapper<WarehouseTransfer> updateWrapper = new LambdaUpdateWrapper<>();
+            updateWrapper.eq(WarehouseTransfer::getId, transferId)
+                    .eq(WarehouseTransfer::getVersion, latest.getVersion())
+                    .set(WarehouseTransfer::getTargetWarehouseId, request.getTargetWarehouseId())
+                    .set(WarehouseTransfer::getTransferQuantity, request.getTransferQuantity())
+                    .set(WarehouseTransfer::getTransferReason, request.getTransferReason())
+                    .set(WarehouseTransfer::getUpdateTime, LocalDateTime.now())
+                    .set(WarehouseTransfer::getVersion, latest.getVersion() + 1);
+            int updated = warehouseTransferMapper.update(null, updateWrapper);
+            if (updated > 0) break;
+            if (attempt == maxRetries - 1) {
+                throw new BusinessException(500, "更新调配单失败，可能已被他人修改");
+            }
         }
-
+        // ======================================
         log.info("编辑调配单成功，调配单号: {}, 新数量: {}, 新目标仓库: {}",
                 transfer.getTransferNo(), request.getTransferQuantity(), request.getTargetWarehouseId());
         return true;
@@ -961,15 +1066,11 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
         log.info("根据批次变化调整仓库库存，仓库ID: {}, 药品ID: {}, 批次ID: {}, 数量变化: {}",
                 warehouseId, drugId, batchId, quantityChange);
 
-        boolean success = false;
-
         try {
-            // 1. 查询仓库药品库存记录
-            LambdaQueryWrapper<WarehouseDrugStock> wrapper = new LambdaQueryWrapper<>();
-            wrapper.eq(WarehouseDrugStock::getWarehouseId, warehouseId)
-                    .eq(WarehouseDrugStock::getDrugId, drugId);
-
-            WarehouseDrugStock stock = warehouseDrugStockMapper.selectOne(wrapper);
+            WarehouseDrugStock stock = warehouseDrugStockMapper.selectOne(
+                    new LambdaQueryWrapper<WarehouseDrugStock>()
+                            .eq(WarehouseDrugStock::getWarehouseId, warehouseId)
+                            .eq(WarehouseDrugStock::getDrugId, drugId));
 
             if (stock == null) {
                 // 如果不存在，创建新记录
@@ -982,14 +1083,12 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
                 Drug drug = drugMapper.selectById(drugId);
                 if (drug != null) {
                     stock.setSafetyStock(drug.getSafetyStock());
+                    stock.setMaxStock(drug.getMaxStock());
                     if (drug.getUnitPrice() != null) {
-                        stock.setStockValue(drug.getUnitPrice().multiply(
-                                BigDecimal.valueOf(Math.max(0, quantityChange))));
+                        stock.setStockValue(drug.getUnitPrice().multiply(BigDecimal.valueOf(Math.max(0, quantityChange))));
                     }
                 }
-
                 warehouseDrugStockMapper.insert(stock);
-                success = true;
             } else {
                 // 2. 更新现有记录 - 使用原子操作避免版本问题
                 int newStockQuantity = stock.getStockQuantity() + quantityChange;
@@ -999,59 +1098,54 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
                     return false;
                 }
 
-                // 原子更新库存数量
-                LambdaUpdateWrapper<WarehouseDrugStock> updateWrapper = new LambdaUpdateWrapper<>();
-                updateWrapper.eq(WarehouseDrugStock::getId, stock.getId())
-                        .eq(WarehouseDrugStock::getVersion, stock.getVersion())
-                        .set(WarehouseDrugStock::getStockQuantity, newStockQuantity);
-
-                // 计算新的库存价值
-                Drug drug = drugMapper.selectById(drugId);
-                if (drug != null && drug.getUnitPrice() != null) {
-                    BigDecimal newStockValue = drug.getUnitPrice()
-                            .multiply(BigDecimal.valueOf(newStockQuantity));
-                    updateWrapper.set(WarehouseDrugStock::getStockValue, newStockValue);
+                // ========== 乐观锁重试更新仓库药品库存 ==========
+                int maxRetries = 3;
+                boolean updated = false;
+                for (int attempt = 0; attempt < maxRetries; attempt++) {
+                    WarehouseDrugStock latestStock = warehouseDrugStockMapper.selectById(stock.getId());
+                    if (latestStock == null) break;
+                    LambdaUpdateWrapper<WarehouseDrugStock> updateWrapper = new LambdaUpdateWrapper<>();
+                    updateWrapper.eq(WarehouseDrugStock::getId, latestStock.getId())
+                            .eq(WarehouseDrugStock::getVersion, latestStock.getVersion())
+                            .set(WarehouseDrugStock::getStockQuantity, newStockQuantity);
+                    // 计算新的库存价值
+                    Drug drug = drugMapper.selectById(drugId);
+                    if (drug != null && drug.getUnitPrice() != null) {
+                        updateWrapper.set(WarehouseDrugStock::getStockValue,
+                                drug.getUnitPrice().multiply(BigDecimal.valueOf(newStockQuantity)));
+                    }
+                    int rows = warehouseDrugStockMapper.update(null, updateWrapper);
+                    if (rows > 0) {
+                        updated = true;
+                        break;
+                    }
+                    if (attempt == maxRetries - 1) {
+                        log.warn("版本冲突或更新失败，仓库ID: {}, 药品ID: {}, 批次ID: {}",
+                                warehouseId, drugId, batchId);
+                    }
                 }
-
-                int updated = warehouseDrugStockMapper.update(null, updateWrapper);
-                success = updated > 0;
-
-                if (!success) {
-                    log.warn("版本冲突或更新失败，仓库ID: {}, 药品ID: {}, 批次ID: {}",
-                            warehouseId, drugId, batchId);
-                }
+                if (!updated) return false;
+                // ===============================================
             }
 
-            // 3. 更新仓库总库存
-            if (success) {
-                LambdaUpdateWrapper<Warehouse> warehouseWrapper = new LambdaUpdateWrapper<>();
-                warehouseWrapper.eq(Warehouse::getId, warehouseId)
-                        .eq(Warehouse::getIsDeleted, 0)
-                        .setSql("current_quantity = current_quantity + " + quantityChange);
-
-
-
-                int warehouseUpdated = warehouseMapper.update(null, warehouseWrapper);
-                success = warehouseUpdated > 0;
-
-                if (success) {
-                    log.info("仓库库存调整成功，仓库ID: {}, 药品ID: {}, 变动量: {}",
-                            warehouseId, drugId, quantityChange);
-                } else {
-                    log.warn("更新仓库总库存失败，仓库ID: {}, 药品ID: {}", warehouseId, drugId);
-                }
+            // 原子更新仓库总库存
+            LambdaUpdateWrapper<Warehouse> warehouseWrapper = new LambdaUpdateWrapper<>();
+            warehouseWrapper.eq(Warehouse::getId, warehouseId)
+                    .eq(Warehouse::getIsDeleted, 0)
+                    .setSql("current_quantity = current_quantity + " + quantityChange);
+            int warehouseUpdated = warehouseMapper.update(null, warehouseWrapper);
+            if (warehouseUpdated > 0) {
+                log.info("仓库库存调整成功，仓库ID: {}, 药品ID: {}, 变动量: {}", warehouseId, drugId, quantityChange);
+                return true;
+            } else {
+                log.warn("更新仓库总库存失败，仓库ID: {}, 药品ID: {}", warehouseId, drugId);
+                return false;
             }
-
         } catch (Exception e) {
-            log.error("调整仓库库存失败，仓库ID: {}, 药品ID: {}, 错误: {}",
-                    warehouseId, drugId, e.getMessage());
-            success = false;
-            // 这里可以选择抛出异常或返回false
+            log.error("调整仓库库存失败，仓库ID: {}, 药品ID: {}, 错误: {}", warehouseId, drugId, e.getMessage());
+            return false;
         }
-
-        return success;
     }
-
     // 转换为库存VO
     private WarehouseDrugStockVO convertToStockVO(WarehouseDrugStock stock) {
         if (stock == null) return null;
@@ -1183,18 +1277,18 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
         List<TransferSuggestionVO> suggestions = new ArrayList<>();
         for (WarehouseDrugStock low : lowStocks) {
             Long drugId = low.getDrugId();
-            Long sourceWarehouseId = low.getWarehouseId();
+            Long targetWarehouseId = low.getWarehouseId();      // 缺货仓库
             int deficit = low.getSafetyStock() - low.getStockQuantity();
 
             // 查找其他仓库中库存超过安全库存的富余仓库
             LambdaQueryWrapper<WarehouseDrugStock> surplusWrapper = new LambdaQueryWrapper<>();
             surplusWrapper.eq(WarehouseDrugStock::getDrugId, drugId)
-                    .ne(WarehouseDrugStock::getWarehouseId, sourceWarehouseId)
+                    .ne(WarehouseDrugStock::getWarehouseId, targetWarehouseId)
                     .apply("stock_quantity > safety_stock");
             List<WarehouseDrugStock> surplusStocks = warehouseDrugStockMapper.selectList(surplusWrapper);
             if (surplusStocks.isEmpty()) continue;
 
-            // 按富余量排序，取最充足的仓库
+            // 按富余量排序，取最充足的仓库作为源仓库
             surplusStocks.sort((a, b) -> {
                 int surplusA = a.getStockQuantity() - a.getSafetyStock();
                 int surplusB = b.getStockQuantity() - b.getSafetyStock();
@@ -1206,16 +1300,14 @@ public class WarehouseServiceImpl extends ServiceImpl<WarehouseMapper, Warehouse
 
             TransferSuggestionVO vo = new TransferSuggestionVO();
             vo.setDrugId(drugId);
-            Drug drug = drugMapper.selectById(drugId);
-            if (drug != null) vo.setDrugName(drug.getName());
-            vo.setSourceWarehouseId(sourceWarehouseId);
-            Warehouse source = warehouseMapper.selectById(sourceWarehouseId);
-            if (source != null) vo.setSourceWarehouseName(source.getWarehouseName());
-            vo.setTargetWarehouseId(best.getWarehouseId());
-            Warehouse target = warehouseMapper.selectById(best.getWarehouseId());
-            if (target != null) vo.setTargetWarehouseName(target.getWarehouseName());
+            vo.setDrugName(drugMapper.selectById(drugId).getName());
+            vo.setSourceWarehouseId(best.getWarehouseId());      // 源仓库 = 富余仓库
+            vo.setSourceWarehouseName(warehouseMapper.selectById(best.getWarehouseId()).getWarehouseName());
+            vo.setTargetWarehouseId(targetWarehouseId);          // 目标仓库 = 缺货仓库
+            vo.setTargetWarehouseName(warehouseMapper.selectById(targetWarehouseId).getWarehouseName());
             vo.setTransferQuantity(transferQty);
             vo.setDeficit(deficit);
+            vo.setAvailableStock(best.getStockQuantity());       // 目标仓库的当前库存（富余仓库）
             suggestions.add(vo);
         }
         return suggestions;
